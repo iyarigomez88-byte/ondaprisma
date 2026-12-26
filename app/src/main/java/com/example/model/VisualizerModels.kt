@@ -48,34 +48,6 @@ enum class LoopMode(val label: String) {
     ONE("Repetir una"),
 }
 
-enum class TrackSourceType {
-    DEMO_SYNTH,
-    LOCAL_FILE,
-}
-
-@Immutable
-data class LyricLine(
-    val timeMs: Long,
-    val text: String,
-    val isTimestamped: Boolean = true,
-)
-
-@Immutable
-data class AudioTrackItem(
-    val id: String,
-    val title: String,
-    val artist: String,
-    val format: String,
-    val durationMs: Long,
-    val uriString: String? = null,
-    val sourceType: TrackSourceType = TrackSourceType.LOCAL_FILE,
-    val waveform: List<Float> = emptyList(),
-    val lyrics: List<LyricLine> = emptyList(),
-    val rawLrc: String = "",
-    val waveformEstimated: Boolean = true,
-    val lyricsEstimated: Boolean = false,
-)
-
 @Immutable
 data class LyricsAiBannerState(
     val showNotice: Boolean = false,

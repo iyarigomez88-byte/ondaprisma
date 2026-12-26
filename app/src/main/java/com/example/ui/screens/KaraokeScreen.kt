@@ -87,10 +87,12 @@ fun KaraokeScreen(
     val activeIndex = state.activeLyricIndex
     val listState = rememberLazyListState()
 
-    LaunchedEffect(activeIndex) {
+    LaunchedEffect(active.id, activeIndex) {
         if (activeIndex >= 0 && lyrics.isNotEmpty()) {
             val target = (activeIndex - 2).coerceAtLeast(0)
-            listState.animateScrollToItem(target)
+            listState.scrollToItem(target)
+        } else if (lyrics.isNotEmpty()) {
+            listState.scrollToItem(0)
         }
     }
 
@@ -164,14 +166,18 @@ fun KaraokeScreen(
                             tint = Color.White,
                         )
                     }
-                    IconButton(
-                        onClick = onOpenEditor,
-                        modifier = Modifier.testTag("karaoke_edit_button"),
+                    FilledIconButton(
+                        onClick = onTogglePlayPause,
+                        enabled = state.hasActiveTrack,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = palette.primaryAccent,
+                            contentColor = Color.Black,
+                        ),
+                        modifier = Modifier.size(48.dp).testTag("karaoke_header_play_pause"),
                     ) {
                         Icon(
-                            Icons.Rounded.EditNote,
-                            contentDescription = stringResource(R.string.action_edit_lyrics),
-                            tint = palette.secondaryAccent,
+                            imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (state.isPlaying) "Pausar" else "Reproducir",
                         )
                     }
                 }
@@ -214,12 +220,12 @@ fun KaraokeScreen(
                             color = Color.White,
                             modifier = Modifier.weight(1f),
                         )
-                        if (!state.lyricsAiBanner.isGenerating) {
+                        run {
                             IconButton(
                                 onClick = onDismissAiBanner,
                                 modifier = Modifier.testTag("dismiss_ai_notice"),
                             ) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Cerrar", tint = Color.White)
+                                Icon(Icons.Rounded.Close, contentDescription = if (state.lyricsAiBanner.isGenerating) "Cancelar sincronización" else "Cerrar", tint = Color.White)
                             }
                         }
                     }
@@ -295,7 +301,7 @@ fun KaraokeScreen(
                                 modifier = Modifier.size(44.dp),
                             )
                             Text(
-                                text = stringResource(R.string.label_karaoke_empty),
+                                text = if (state.hasActiveTrack) "Sin letra. Importa LRC o sincroniza con el audio." else "Carga una canción desde Reproductor.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = Color.White,
                                 textAlign = TextAlign.Center,
@@ -303,6 +309,7 @@ fun KaraokeScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Button(
                                     onClick = onImportLyrics,
+                                    enabled = state.hasActiveTrack,
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = palette.primaryAccent,
                                         contentColor = Color.Black,
@@ -317,6 +324,7 @@ fun KaraokeScreen(
                                 }
                                 OutlinedButton(
                                     onClick = onOpenEditor,
+                                    enabled = state.hasActiveTrack,
                                     modifier = Modifier
                                         .height(48.dp)
                                         .testTag("karaoke_empty_edit_button"),
@@ -373,7 +381,7 @@ fun KaraokeScreen(
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .fillMaxWidth(state.activeLyricProgress.coerceIn(0.03f, 1f))
+                                            .fillMaxWidth(state.activeLyricProgress.coerceIn(0f, 1f))
                                             .height(5.dp)
                                             .clip(RoundedCornerShape(3.dp))
                                             .background(Brush.horizontalGradient(palette.colors)),
@@ -420,6 +428,7 @@ fun KaraokeScreen(
                         // Import LRC / TXT
                         IconButton(
                             onClick = onImportLyrics,
+                            enabled = state.hasActiveTrack,
                             modifier = Modifier.testTag("karaoke_import_lrc_button"),
                         ) {
                             Icon(
@@ -453,6 +462,7 @@ fun KaraokeScreen(
                         // Play/Pause
                         FilledIconButton(
                             onClick = onTogglePlayPause,
+                            enabled = state.hasActiveTrack,
                             colors = IconButtonDefaults.filledIconButtonColors(
                                 containerColor = palette.primaryAccent,
                                 contentColor = Color.Black,
@@ -469,15 +479,12 @@ fun KaraokeScreen(
                         }
 
                         // AI Lyrics lookup
-                        IconButton(
+                        TextButton(
                             onClick = onRequestAiLyrics,
+                            enabled = state.hasActiveTrack && !state.lyricsAiBanner.isGenerating,
                             modifier = Modifier.testTag("karaoke_ai_lyrics_button"),
                         ) {
-                            Icon(
-                                Icons.Rounded.AutoAwesome,
-                                contentDescription = stringResource(R.string.action_ai_lyrics),
-                                tint = palette.secondaryAccent,
-                            )
+                            Text("Auto-sync", color = if (state.hasActiveTrack) palette.secondaryAccent else MaterialTheme.colorScheme.onSurfaceVariant)
                         }
 
                         // Offset reset / sync
@@ -510,6 +517,7 @@ fun KaraokeScreen(
                         }
                         TextButton(
                             onClick = onOpenEditor,
+                            enabled = state.hasActiveTrack,
                             modifier = Modifier
                                 .height(48.dp)
                                 .testTag("karaoke_sync_editor_button"),

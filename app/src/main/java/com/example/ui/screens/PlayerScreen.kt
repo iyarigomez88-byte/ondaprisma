@@ -114,7 +114,7 @@ fun PlayerScreen(
                         color = MaterialTheme.colorScheme.onBackground,
                     )
                     Text(
-                        text = "Audio local • visualización y karaoke",
+                        text = "Audio + LRC/TXT del mismo nombre",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -122,6 +122,7 @@ fun PlayerScreen(
                 Spacer(modifier = Modifier.width(8.dp))
                 Button(
                     onClick = onImportAudio,
+                    enabled = !state.isImportingAudio,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = palette.primaryAccent,
                         contentColor = Color.Black,
@@ -321,7 +322,7 @@ fun PlayerScreen(
 
                     Text(
                         text = state.audioFrame.signalOrigin.label + " • " + when {
-                            active.sourceType == TrackSourceType.DEMO_SYNTH -> "Demo sintetizada"
+                            !state.hasActiveTrack -> "Biblioteca vacía"
                             active.waveformEstimated -> "Envolvente no verificada"
                             else -> "Envolvente analizada"
                         },
@@ -370,6 +371,7 @@ fun PlayerScreen(
                         }
                         IconButton(
                             onClick = onSkipPrevious,
+                            enabled = state.hasActiveTrack,
                             modifier = Modifier.testTag("player_prev_button"),
                         ) {
                             Icon(
@@ -381,6 +383,7 @@ fun PlayerScreen(
                         }
                         FilledIconButton(
                             onClick = onTogglePlayPause,
+                            enabled = state.hasActiveTrack,
                             colors = IconButtonDefaults.filledIconButtonColors(
                                 containerColor = palette.primaryAccent,
                                 contentColor = Color.Black,
@@ -397,6 +400,7 @@ fun PlayerScreen(
                         }
                         IconButton(
                             onClick = onSkipNext,
+                            enabled = state.hasActiveTrack,
                             modifier = Modifier.testTag("player_next_button"),
                         ) {
                             Icon(

@@ -12,7 +12,7 @@ OndaPrisma integra reproducción local, procesamiento digital de señales (DSP),
 - FFT radix-2 con ventana Hann, RMS relativo a escala digital y estimación monofónica de tono basada en YIN.
 - Geometrías, paletas, vúmetros, síntesis de tonos y escenas guardadas.
 - Envolvente temporal WAV/PCM por bloques y decodificación progresiva de formatos comprimidos.
-- Karaoke mediante LRC/TXT importado y edición manual; generación **opt-in** de letras originales con tiempos aproximados mediante Firebase AI/Gemini.
+- Biblioteca sin pista demo, transporte compartido entre reproductor y karaoke, asociación automática de LRC/TXT del mismo nombre, y Auto-sync opcional con el audio local mediante Firebase AI/Gemini.
 
 ## Arquitectura
 
@@ -47,9 +47,10 @@ Los archivos importados en versiones anteriores carecen de procedencia de envolv
 
 ## Privacidad y karaoke
 
-- Las pistas y la captura vocal se procesan localmente.
-- Solo cuando el usuario acepta generar una letra se envían título, artista y duración a Firebase AI/Gemini. El audio no se envía.
-- Los textos generados son originales y sus tiempos son estimados; no constituyen transcripción ni alineación fonética de la canción.
+- La reproducción, visualización, captura vocal y LRC funcionan localmente. La biblioteca empieza vacía; las canciones locales previamente guardadas se restauran sin reproducción automática.
+- Selecciona juntos `Cancion.mp3` y `Cancion.lrc` (o TXT) para vincularlos por nombre. LRC usa el reloj real de MediaPlayer, incluyendo pausas, velocidad y saltos; TXT sin tiempos conserva una distribución aproximada.
+- Auto-sync requiere autorización por pista: envía el archivo local completo (máximo 12 MiB) y la letra existente, si hay, a Firebase AI/Gemini. El modelo intenta alinear el texto aportado o transcribir exclusivamente lo audible; sin fuentes externas. No se envía audio sin aceptación. Puede consumir datos y cuota.
+- Se descartan respuestas con marcas inválidas, desordenadas o fuera del audio, o con texto distinto al suministrado. El resultado se guarda y se marca como estimado: aún falta medir precisión con canciones autorizadas. La edición manual sigue disponible; si falla, se conserva el texto previo.
 - La app pausa la reproducción/síntesis y detiene el micrófono al abandonar el primer plano. No es todavía un reproductor de fondo basado en MediaSession.
 
 ## Doctor — diagnóstico del entorno
@@ -74,7 +75,7 @@ keytool -genkeypair -keystore debug.keystore -storepass android -alias androidde
 bash gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
-El pipeline Android QA ejecuta también un job JVM independiente del SDK, con las mismas fuentes SignalDsp/WavEnvelope y sus 10 pruebas JUnit. En una máquina con Java y Maven: `python scripts/test-dsp.py`. El job Android conserva resultados y APK debug si su compilación termina correctamente. El primer build deberá confirmar SDK, dependencias, configuración y compatibilidad reales. Un APK debug usa firma de pruebas; no reemplaza directamente una instalación con otra firma.
+El pipeline Android QA ejecuta también un job JVM independiente del SDK, con las mismas fuentes SignalDsp/WavEnvelope/LrcParser/PlaybackIntent y sus pruebas JUnit. En una máquina con Java y Maven: `python scripts/test-dsp.py`. El job Android conserva resultados y APK debug si su compilación termina correctamente. El primer build deberá confirmar SDK, dependencias, configuración y compatibilidad reales. Un APK debug usa firma de pruebas; no reemplaza directamente una instalación con otra firma.
 
 ## Roadmap de ingeniería
 
@@ -86,7 +87,8 @@ El pipeline Android QA ejecuta también un job JVM independiente del SDK, con la
 - [x] Pruebas de regresión escritas y configuración de CI.
 - [ ] Verificar compilación y ejecución en dispositivos físicos.
 - [ ] Medición estéreo real mediante una ruta PCM multicanal (por ejemplo, Media3 AudioProcessor).
-- [ ] Alineación de letras suministradas por el usuario con el audio real; conservar edición manual y medir error temporal.
+- [x] Auto-sync asistido por audio con consentimiento, validación LRC, caché local y transporte karaoke compartido.
+- [ ] Validar precisión temporal del Auto-sync con audio autorizado; investigar alineación fonética offline.
 - [ ] Espectrograma, estimación de BPM y benchmarks de latencia, consumo y FPS.
 - [ ] Exportación audiovisual con material propio o autorizado.
 - [ ] Seleccionar licencia de distribución con el autor.

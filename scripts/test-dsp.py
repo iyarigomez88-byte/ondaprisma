@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the production DSP and WAV Kotlin tests on the JVM, without Android SDK."""
+"""Run the production DSP, WAV, LRC and transport Kotlin tests on the JVM, without Android SDK."""
 import shutil
 import subprocess
 import sys
@@ -19,14 +19,15 @@ def main():
         shutil.copy2(ROOT / "qa/dsp-jvm/pom.xml", workspace / "pom.xml")
         # Copy the actual production files, not parallel/reimplemented test versions.
         for flavor, names in [
-            ("main", ["SignalDsp.kt", "WavEnvelope.kt"]),
-            ("test", ["SignalDspTest.kt", "WavEnvelopeTest.kt"]),
+            ("main", ["SignalDsp.kt", "WavEnvelope.kt", "LrcParser.kt", "PlaybackIntent.kt"]),
+            ("test", ["SignalDspTest.kt", "WavEnvelopeTest.kt", "LrcParserTest.kt", "PlaybackIntentTest.kt"]),
         ]:
             source = ROOT / f"app/src/{flavor}/java/com/example/audio"
             destination = workspace / f"src/{flavor}/kotlin"
             destination.mkdir(parents=True)
             for name in names:
                 shutil.copy2(source / name, destination / name)
+        shutil.copy2(ROOT / "app/src/main/java/com/example/model/AudioTrackModels.kt", workspace / "src/main/kotlin")
         result = subprocess.run([maven, "-B", "-f", str(workspace / "pom.xml"), "test"], check=False)
         reports = workspace / "target/surefire-reports"
         if reports.exists():

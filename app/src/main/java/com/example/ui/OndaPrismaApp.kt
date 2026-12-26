@@ -179,8 +179,8 @@ fun OndaPrismaApp(
         if (consentTrack != null) {
             AlertDialog(
                 onDismissRequest = { aiConsentTrackId = null },
-                title = { Text("Generar letra original con Gemini") },
-                text = { Text("Se enviarán el título, artista y duración de «${consentTrack.title}» a Firebase AI/Gemini. No se envía el audio. La letra será original y sus tiempos son aproximados; puede requerir edición manual. Si ya hay una letra guardada, se reemplazará al recibir una respuesta válida.") },
+                title = { Text("Auto-sync con Gemini") },
+                text = { Text("Se enviará el audio local completo de «${consentTrack.title}» (máx. 12 MiB) y, si existe, su letra a Firebase AI/Gemini. Se intentará alinear la letra o transcribir solo lo audible. Usa archivos que tengas autorización para procesar. Los tiempos son estimados; una respuesta inválida no reemplazará tu letra. Puede consumir datos o cuota.") },
                 confirmButton = {
                     TextButton(
                         enabled = state.activeTrackId == consentTrack.id && !state.lyricsAiBanner.isGenerating,
@@ -188,7 +188,7 @@ fun OndaPrismaApp(
                             aiConsentTrackId = null
                             viewModel.requestAiLyricsForActiveTrack(consentTrack.id)
                         },
-                    ) { Text("Generar") }
+                    ) { Text("Autorizar y sincronizar") }
                 },
                 dismissButton = { TextButton(onClick = { aiConsentTrackId = null }) { Text("Cancelar") } },
             )
@@ -289,7 +289,7 @@ fun OndaPrismaApp(
                                 palette = palette,
                                 onTogglePlayPause = viewModel::togglePlayPause,
                                 onOpenAudioPicker = {
-                                    audioPickerLauncher.launch(arrayOf("audio/mpeg", "audio/wav", "audio/x-wav", "audio/wave", "audio/*"))
+                                    audioPickerLauncher.launch(arrayOf("audio/*", "text/*", "application/octet-stream"))
                                 },
                                 onSelectSource = viewModel::setAudioSource,
                                 onSelectShape = viewModel::setWaveShape,
@@ -306,7 +306,7 @@ fun OndaPrismaApp(
                                 state = state,
                                 palette = palette,
                                 onImportAudio = {
-                                    audioPickerLauncher.launch(arrayOf("audio/mpeg", "audio/wav", "audio/x-wav", "audio/wave", "audio/*"))
+                                    audioPickerLauncher.launch(arrayOf("audio/*", "text/*", "application/octet-stream"))
                                 },
                                 onPlayTrack = viewModel::playTrack,
                                 onRemoveTrack = viewModel::removeTrack,
@@ -329,7 +329,7 @@ fun OndaPrismaApp(
                                 state = state,
                                 palette = palette,
                                 onTogglePlayPause = viewModel::togglePlayPause,
-                                onSeekToMs = viewModel::seekTo,
+                                onSeekToMs = viewModel::seekToLyric,
                                 onImportLyrics = {
                                     lyricsPickerLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
                                 },
