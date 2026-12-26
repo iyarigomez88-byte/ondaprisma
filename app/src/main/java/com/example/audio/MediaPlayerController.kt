@@ -15,14 +15,13 @@ class MediaPlayerController(
     private val context: Context,
     private val onCompletion: () -> Unit,
     private val onError: (String) -> Unit,
-    private val onAudioCapture: (waveform: ByteArray, fft: ByteArray?, samplingRateHz: Int) -> Unit = { _, _, _ -> },
+    private val onAudioCapture: (waveform: ByteArray) -> Unit = {},
 ) {
     private var player: MediaPlayer? = null
     private var visualizer: Visualizer? = null
-    @Volatile
-    private var lastFft: ByteArray? = null
     private var currentUri: String? = null
     private var prepared = false
+    private var playWhenReady = false
     private var volume = 0.85f
     private var playbackSpeed = 1.0f
     private val prepareGeneration = AtomicInteger(0)
@@ -65,6 +64,7 @@ class MediaPlayerController(
         val gen = prepareGeneration.incrementAndGet()
         return try {
             releasePlayerOnly()
+            playWhenReady = autoPlay
             val mp = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -88,7 +88,7 @@ class MediaPlayerController(
                     }
                     applyPlaybackSpeedInternal(ready, playbackSpeed)
                     attachVisualizer(ready.audioSessionId)
-                    if (autoPlay) {
+                    if (playWhenReady) {
                         ready.start()
                         setVisualizerEnabled(true)
                     }
@@ -152,7 +152,8 @@ class MediaPlayerController(
                 val range = Visualizer.getCaptureSizeRange()
                 val minCap = range.getOrNull(0) ?: 128
                 val maxCap = range.getOrNull(1) ?: 256
-                captureSize = maxCap.coerceAtLeast(minCap).coerceAtMost(256)
+                captureSize = minOf(maxCap, 1024).coerceAtLeast(minCap)
+                setScalingMode(Visualizer.SCALING_MODE_AS_PLAYED)
                 val maxRate = Visualizer.getMaxCaptureRate().coerceAtLeast(2_000)
                 setDataCaptureListener(
                     object : Visualizer.OnDataCaptureListener {
@@ -162,8 +163,7 @@ class MediaPlayerController(
                             samplingRate: Int,
                         ) {
                             if (waveform != null && waveform.isNotEmpty()) {
-                                val hz = if (samplingRate > 0) samplingRate / 1000 else 44_100
-                                onAudioCapture(waveform, lastFft, hz)
+                                if (this@MediaPlayerController.visualizer === visualizer) onAudioCapture(waveform)
                             }
                         }
 
@@ -172,14 +172,12 @@ class MediaPlayerController(
                             fft: ByteArray?,
                             samplingRate: Int,
                         ) {
-                            if (fft != null && fft.isNotEmpty()) {
-                                lastFft = fft.copyOf()
-                            }
+                            // Waveform and FFT are calculated from the same PCM snapshot in SignalDsp.
                         }
                     },
                     (maxRate / 2).coerceAtLeast(1_000),
                     true,
-                    true,
+                    false,
                 )
             }
             visualizer = v
@@ -199,7 +197,6 @@ class MediaPlayerController(
     }
 
     private fun releaseVisualizer() {
-        lastFft = null
         try {
             visualizer?.enabled = false
         } catch (_: Exception) {
@@ -214,6 +211,7 @@ class MediaPlayerController(
     fun hasLoaded(uriString: String): Boolean = prepared && currentUri == uriString
 
     fun play() {
+        playWhenReady = true
         try {
             if (prepared && player?.isPlaying == false) {
                 applyPlaybackSpeedInternal(player!!, playbackSpeed)
@@ -227,6 +225,7 @@ class MediaPlayerController(
     }
 
     fun pause() {
+        playWhenReady = false
         try {
             if (prepared && player?.isPlaying == true) {
                 player?.pause()
@@ -284,6 +283,7 @@ class MediaPlayerController(
     }
 
     private fun releasePlayerOnly() {
+        playWhenReady = false
         prepared = false
         currentUri = null
         releaseVisualizer()

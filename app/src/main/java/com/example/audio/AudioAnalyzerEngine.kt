@@ -6,14 +6,16 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.SystemClock
 import com.example.model.AudioFrame
+import com.example.model.SignalOrigin
 import com.example.model.AudioSourceMode
 import com.example.model.VisualizerConfig
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.ln
-import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -36,33 +38,26 @@ class AudioAnalyzerEngine {
     @Volatile
     private var micRunning = false
 
-    @Volatile
-    private var micRms = 0f
+    private data class PcmSnapshot(
+        val samples: FloatArray = FloatArray(AudioFrame.SAMPLE_COUNT),
+        val spectrum: FloatArray = FloatArray(AudioFrame.SPECTRUM_COUNT),
+        val rms: Float = 0f,
+        val pitch: Float = 0f,
+        val timestampMs: Long = 0L,
+    )
 
     @Volatile
-    private var micPitchHz = 0f
+    private var micPcm = PcmSnapshot()
 
     @Volatile
-    private var micSamples = FloatArray(AudioFrame.SAMPLE_COUNT)
+    private var playbackPcm = PcmSnapshot()
 
-    @Volatile
-    private var micSpectrum = FloatArray(AudioFrame.SPECTRUM_COUNT)
-
-    // Live playback PCM/FFT capture fed by MediaPlayer Visualizer or AudioTrack demo synth
-    @Volatile
-    private var playbackRms = 0f
-
-    @Volatile
-    private var playbackPitchHz = 0f
-
-    @Volatile
-    private var playbackSamples = FloatArray(AudioFrame.SAMPLE_COUNT)
-
-    @Volatile
-    private var playbackSpectrum = FloatArray(AudioFrame.SPECTRUM_COUNT)
-
-    @Volatile
-    private var lastPlaybackPcmMs = 0L
+    private var playbackGeneration = 0L
+    private val playbackWorker = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(1),
+        { task -> Thread(task, "OndaPrisma-playback-dsp").apply { isDaemon = true } },
+        ThreadPoolExecutor.DiscardOldestPolicy(),
+    )
 
     @Volatile
     private var toneTrack: AudioTrack? = null
@@ -93,145 +88,69 @@ class AudioAnalyzerEngine {
         get() = micRunning
 
     val currentMicPitchHz: Float
-        get() = micPitchHz
+        get() = micPcm.pitch
 
     val currentMicRms: Float
-        get() = micRms
+        get() = micPcm.rms
 
-    /**
-     * Feeds real-time PCM waveform and FFT spectrum captured directly from MediaPlayer's
-     * Visualizer API or the built-in AudioTrack synthesizer — giving music the exact same
-     * crisp, organic, transient-accurate reactivity as the live microphone.
-     */
-    fun feedPlaybackPcm(
-        waveformBytes: ByteArray,
-        fftBytes: ByteArray? = null,
-        samplingRateHz: Int = 44_100,
-    ) {
-        if (waveformBytes.isEmpty()) return
-        val n = waveformBytes.size
-        val safeRate = samplingRateHz.coerceIn(8_000, 192_000).toFloat()
-        var sumSq = 0.0
-        var zeroCrossings = 0
-        var prev = ((waveformBytes[0].toInt() and 0xFF) - 128)
-        for (i in 0 until n) {
-            val centered = (waveformBytes[i].toInt() and 0xFF) - 128
-            val v = centered / 128f
-            sumSq += v * v
-            if ((prev < 0 && centered >= 0) || (prev >= 0 && centered < 0)) {
-                zeroCrossings++
-            }
-            prev = centered
+    private fun snapshot(pcm: FloatArray, pitchHz: Float = 0f): PcmSnapshot {
+        val display = FloatArray(AudioFrame.SAMPLE_COUNT) { i ->
+            pcm[(i.toLong() * pcm.size / AudioFrame.SAMPLE_COUNT).toInt().coerceAtMost(pcm.lastIndex)]
         }
-        val rms = sqrt(sumSq / n).toFloat().coerceIn(0f, 1f)
-        playbackRms = playbackRms * 0.45f + rms * 0.55f
-
-        val estPitch = if (rms > 0.015f) {
-            ((zeroCrossings / 2f) * safeRate / n).coerceIn(55f, 2000f)
-        } else {
-            0f
-        }
-        playbackPitchHz = if (estPitch > 0f) {
-            if (playbackPitchHz > 0f) playbackPitchHz * 0.65f + estPitch * 0.35f else estPitch
-        } else {
-            playbackPitchHz * 0.85f
-        }
-
-        val sampled = FloatArray(AudioFrame.SAMPLE_COUNT)
-        val step = n.toFloat() / AudioFrame.SAMPLE_COUNT
-        for (i in sampled.indices) {
-            val idx = (i * step).toInt().coerceIn(0, n - 1)
-            sampled[i] = (((waveformBytes[idx].toInt() and 0xFF) - 128) / 128f).coerceIn(-1f, 1f)
-        }
-        playbackSamples = sampled
-
-        val spec = FloatArray(AudioFrame.SPECTRUM_COUNT)
-        if (fftBytes != null && fftBytes.size >= 4) {
-            val binCount = (fftBytes.size / 2) - 1
-            for (k in spec.indices) {
-                val bin = (1 + k * binCount / spec.size).coerceIn(1, binCount)
-                val re = fftBytes[2 * bin].toDouble()
-                val im = fftBytes[2 * bin + 1].toDouble()
-                spec[k] = (sqrt(re * re + im * im) / 96.0).toFloat().coerceIn(0f, 1f)
-            }
-        } else {
-            computeDftSpectrum(sampled, spec)
-        }
-        playbackSpectrum = spec
-        lastPlaybackPcmMs = System.currentTimeMillis()
+        return PcmSnapshot(
+            samples = display,
+            spectrum = SignalDsp.spectrum(pcm, AudioFrame.SPECTRUM_COUNT),
+            rms = SignalDsp.rms(pcm),
+            pitch = pitchHz,
+            timestampMs = SystemClock.elapsedRealtime(),
+        )
     }
 
-    private fun feedSynthShorts(buffer: ShortArray, count: Int, freqHz: Float) {
+    /** Visualizer waveform is unsigned 8-bit mono. Do not infer pitch or stereo from a music mix. */
+    @Synchronized
+    fun feedPlaybackPcm(waveformBytes: ByteArray) {
+        if (waveformBytes.isEmpty() || playbackWorker.isShutdown) return
+        val generation = playbackGeneration
+        val copy = waveformBytes.copyOf()
+        playbackWorker.execute {
+            val pcm = FloatArray(copy.size) { ((copy[it].toInt() and 0xff) - 128) / 128f }
+            val fresh = snapshot(pcm)
+            synchronized(this@AudioAnalyzerEngine) {
+                if (generation == playbackGeneration) playbackPcm = fresh
+            }
+        }
+    }
+
+    private fun feedSynthShorts(buffer: ShortArray, count: Int, freqHz: Float, owner: AudioTrack) {
         if (count <= 0) return
-        var sumSq = 0.0
-        for (i in 0 until count) {
-            val v = buffer[i] / 32768f
-            sumSq += v * v
-        }
-        val rms = sqrt(sumSq / count).toFloat().coerceIn(0f, 1f)
-        playbackRms = playbackRms * 0.45f + rms * 0.55f
-        playbackPitchHz = freqHz
-
-        val sampled = FloatArray(AudioFrame.SAMPLE_COUNT)
-        val step = (count.toFloat() / AudioFrame.SAMPLE_COUNT).coerceAtLeast(1f)
-        for (i in sampled.indices) {
-            val idx = (i * step).toInt().coerceIn(0, count - 1)
-            sampled[i] = (buffer[idx] / 32768f).coerceIn(-1f, 1f)
-        }
-        playbackSamples = sampled
-
-        val spec = FloatArray(AudioFrame.SPECTRUM_COUNT)
-        computeDftSpectrum(sampled, spec)
-        playbackSpectrum = spec
-        lastPlaybackPcmMs = System.currentTimeMillis()
-    }
-
-    private fun computeDftSpectrum(sampled: FloatArray, outSpec: FloatArray) {
-        val n = sampled.size
-        for (k in outSpec.indices) {
-            var re = 0.0
-            var im = 0.0
-            val freqFactor = (k + 1) * 0.5
-            for (t in 0 until n step 2) {
-                val angle = 2.0 * PI * freqFactor * t / n
-                val s = sampled[t].toDouble()
-                re += s * cos(angle)
-                im -= s * sin(angle)
-            }
-            outSpec[k] = (sqrt(re * re + im * im) / (n * 0.25)).toFloat().coerceIn(0f, 1f)
+        val fresh = snapshot(FloatArray(count) { buffer[it] / 32768f }, freqHz)
+        synchronized(this@AudioAnalyzerEngine) {
+            if (toneRunning && toneTrack === owner) playbackPcm = fresh
         }
     }
 
+    @Synchronized
     fun clearPlaybackPcm() {
-        playbackRms = 0f
-        playbackPitchHz = 0f
-        lastPlaybackPcmMs = 0L
-        playbackSamples = FloatArray(AudioFrame.SAMPLE_COUNT)
-        playbackSpectrum = FloatArray(AudioFrame.SPECTRUM_COUNT)
+        playbackGeneration++
+        playbackWorker.queue.clear()
+        playbackPcm = PcmSnapshot()
     }
 
     @SuppressLint("MissingPermission")
+    @Synchronized
     fun startMic() {
         if (micRunning) return
         val minBuf = AudioRecord.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
+            sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
         )
         if (minBuf <= 0) return
 
         val record = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf.coerceAtLeast(2048),
-            )
+            AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, minBuf.coerceAtLeast(8192))
         } catch (_: Exception) {
             return
         }
-
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             record.release()
             return
@@ -240,73 +159,52 @@ class AudioAnalyzerEngine {
         audioRecord = record
         micRunning = true
         micThread = Thread {
-            val readBuf = ShortArray(512)
+            val readBuf = ShortArray(2048)
             try {
                 record.startRecording()
-                while (micRunning) {
-                    val read = record.read(readBuf, 0, readBuf.size)
-                    if (read > 0) {
-                        var sumSq = 0.0
-                        var zeroCrossings = 0
-                        var prev = readBuf[0].toInt()
-                        for (i in 0 until read) {
-                            val v = readBuf[i] / 32768f
-                            sumSq += v * v
-                            if ((prev < 0 && readBuf[i] >= 0) || (prev >= 0 && readBuf[i] < 0)) {
-                                zeroCrossings++
-                            }
-                            prev = readBuf[i].toInt()
-                        }
-                        val rms = sqrt(sumSq / read).toFloat().coerceIn(0f, 1f)
-                        micRms = micRms * 0.50f + rms * 0.50f
-
-                        val estPitch = if (rms > 0.018f) {
-                            ((zeroCrossings / 2f) * sampleRate / read).coerceIn(55f, 1600f)
-                        } else {
-                            0f
-                        }
-                        micPitchHz = if (estPitch > 0f) {
-                            if (micPitchHz > 0f) micPitchHz * 0.65f + estPitch * 0.35f else estPitch
-                        } else {
-                            micPitchHz * 0.85f
-                        }
-
-                        val sampled = FloatArray(AudioFrame.SAMPLE_COUNT)
-                        val step = (read.toFloat() / AudioFrame.SAMPLE_COUNT).coerceAtLeast(1f)
-                        for (i in sampled.indices) {
-                            val idx = (i * step).toInt().coerceIn(0, read - 1)
-                            sampled[i] = (readBuf[idx] / 32768f).coerceIn(-1f, 1f)
-                        }
-                        micSamples = sampled
-
-                        val spec = FloatArray(AudioFrame.SPECTRUM_COUNT)
-                        computeDftSpectrum(sampled, spec)
-                        micSpectrum = spec
+                var offset = 0
+                while (micRunning && audioRecord === record) {
+                    val read = record.read(readBuf, offset, readBuf.size - offset)
+                    if (read <= 0) break
+                    offset += read
+                    if (offset < readBuf.size) continue
+                    val pcm = FloatArray(readBuf.size) { readBuf[it] / 32768f }
+                    val fresh = snapshot(pcm, SignalDsp.monophonicPitch(pcm, sampleRate))
+                    synchronized(this@AudioAnalyzerEngine) {
+                        if (audioRecord === record && micRunning) micPcm = fresh
                     }
+                    offset = 0
                 }
             } catch (_: Exception) {
+                // Permission may be revoked while recording.
             } finally {
-                try {
-                    record.stop()
-                } catch (_: Exception) {
+                synchronized(this@AudioAnalyzerEngine) {
+                    if (audioRecord === record) {
+                        audioRecord = null
+                        micThread = null
+                        micRunning = false
+                        micPcm = PcmSnapshot()
+                    }
                 }
-                try {
-                    record.release()
-                } catch (_: Exception) {
-                }
+                try { record.stop() } catch (_: Exception) {}
+                try { record.release() } catch (_: Exception) {}
             }
         }.apply {
+            name = "OndaPrisma-mic-dsp"
             isDaemon = true
             start()
         }
     }
 
+    @Synchronized
     fun stopMic() {
+        val record = audioRecord
         micRunning = false
         audioRecord = null
         micThread = null
-        micRms = 0f
-        micPitchHz = 0f
+        micPcm = PcmSnapshot()
+        // Unblock read(); its owning worker releases the resource in finally.
+        try { record?.stop() } catch (_: Exception) {}
     }
 
     fun updateToneOutput(mode: SynthToneMode, freqHz: Float, amplitude: Float) {
@@ -321,6 +219,7 @@ class AudioAnalyzerEngine {
         }
     }
 
+    @Synchronized
     private fun ensureToneStarted() {
         if (toneRunning) return
         val minBuf = AudioTrack.getMinBufferSize(
@@ -358,7 +257,7 @@ class AudioAnalyzerEngine {
             val outBuf = ShortArray(512)
             try {
                 track.play()
-                while (toneRunning) {
+                while (toneRunning && toneTrack === track) {
                     val mode = currentSynthMode
                     val baseFreq = currentSynthFreq.toDouble()
                     val amp = currentSynthAmp.toDouble() * 0.45
@@ -385,12 +284,19 @@ class AudioAnalyzerEngine {
                         outBuf[i] = (s * amp * 32767.0).toInt().coerceIn(-32767, 32767).toShort()
                     }
                     track.write(outBuf, 0, outBuf.size)
-                    if (mode == SynthToneMode.DEMO_CHORD) {
-                        feedSynthShorts(outBuf, outBuf.size, currentSynthFreq)
+                    if (mode == SynthToneMode.DEMO_CHORD && toneTrack === track && toneRunning) {
+                        feedSynthShorts(outBuf, outBuf.size, currentSynthFreq, track)
                     }
                 }
             } catch (_: Exception) {
             } finally {
+                synchronized(this@AudioAnalyzerEngine) {
+                    if (toneTrack === track) {
+                        toneTrack = null
+                        toneThread = null
+                        toneRunning = false
+                    }
+                }
                 try {
                     track.stop()
                 } catch (_: Exception) {
@@ -406,10 +312,13 @@ class AudioAnalyzerEngine {
         }
     }
 
+    @Synchronized
     fun stopTone() {
+        val track = toneTrack
         toneRunning = false
         toneTrack = null
         toneThread = null
+        try { track?.pause() } catch (_: Exception) {}
     }
 
     fun nextFrame(
@@ -430,44 +339,54 @@ class AudioAnalyzerEngine {
 
         var pitchHz = 0f
         var rawRms = 0f
+        var measuredRms = 0f
+        var origin = SignalOrigin.IDLE
+        val mic = micPcm
+        val playback = playbackPcm
+        val now = SystemClock.elapsedRealtime()
 
         when {
             config.audioSource == AudioSourceMode.MICROPHONE -> {
-                if (micRunning && micRms > 0.012f) {
+                if (micRunning && mic.timestampMs > 0L && now - mic.timestampMs < 500L) {
+                    origin = SignalOrigin.MIC_MONO
+                    measuredRms = mic.rms
                     phase += dt * (2.2f + config.sweepSpeed * 5.2f)
-                    val src = micSamples
+                    val src = mic.samples
                     val gain = (if (config.smartGain) gainAuto else 1f) * config.reactivity * 1.6f
                     for (i in samples.indices) {
                         samples[i] = (src[i] * gain).coerceIn(-1f, 1f)
                     }
-                    val sp = micSpectrum
+                    val sp = mic.spectrum
                     for (i in spectrum.indices) {
                         spectrum[i] = (sp[i] * gain * 1.4f).coerceIn(0f, 1f)
                     }
-                    rawRms = (micRms * gain).coerceIn(0f, 1f)
-                    pitchHz = micPitchHz.coerceAtLeast(0f)
+                    rawRms = (mic.rms * gain).coerceIn(0f, 1f)
+                    pitchHz = mic.pitch.coerceAtLeast(0f)
                 }
             }
 
             config.audioSource == AudioSourceMode.PLAYER -> {
                 if (playerPlaying) {
-                    val hasFreshLivePcm = (timestampMs - lastPlaybackPcmMs) < 350L && playbackRms > 0.008f
+                    val hasFreshLivePcm = playback.timestampMs > 0L && now - playback.timestampMs < 500L
                     if (hasFreshLivePcm) {
+                        origin = if (isDemoTrack) SignalOrigin.SYNTHETIC else SignalOrigin.PLAYER_MONO
+                        measuredRms = playback.rms
                         // Exact same raw PCM + FFT reactive pipeline as the live microphone!
                         phase += dt * (2.2f + config.sweepSpeed * 5.2f)
-                        val src = playbackSamples
+                        val src = playback.samples
                         val gain = (if (config.smartGain) gainAuto else 1f) * config.reactivity * 1.65f
                         for (i in samples.indices) {
                             samples[i] = (src[i] * gain).coerceIn(-1f, 1f)
                         }
-                        val sp = playbackSpectrum
+                        val sp = playback.spectrum
                         for (i in spectrum.indices) {
                             spectrum[i] = (sp[i] * gain * 1.45f).coerceIn(0f, 1f)
                         }
-                        rawRms = (playbackRms * gain).coerceIn(0f, 1f)
-                        pitchHz = playbackPitchHz.coerceAtLeast(0f)
+                        rawRms = (playback.rms * gain).coerceIn(0f, 1f)
+                        pitchHz = playback.pitch.coerceAtLeast(0f)
                     } else {
-                        // Fallback waveform-driven organic reactivity when Visualizer API is unavailable
+                        // No trustworthy PCM available: decorative animation only.
+                        origin = if (isDemoTrack) SignalOrigin.SYNTHETIC else SignalOrigin.ESTIMATED
                         phase += dt * (2.4f + config.sweepSpeed * 5.2f)
                         val waveAmp = sampleWaveformAt(playerWaveform, playerProgress)
                         val env = (waveAmp * playerVolume).coerceIn(0.05f, 1f)
@@ -479,7 +398,7 @@ class AudioAnalyzerEngine {
                         } else {
                             110f + waveAmp * 480f + 85f * sin(phase * 0.7).toFloat()
                         }
-                        pitchHz = synthFreq
+                        pitchHz = if (isDemoTrack) synthFreq else 0f
 
                         val cycles = (2.2f + (synthFreq / 210f)).coerceIn(2.0f, 7.2f)
                         val harm = config.harmonics.coerceAtLeast(0.35f)
@@ -491,7 +410,7 @@ class AudioAnalyzerEngine {
                                 sin(x * 2.0 * PI * (cycles * 3.7) + phase * 4.1).toFloat() * (0.24f * harm * waveAmp)
                             samples[i] = (w * totalAmp * win * 1.15f).coerceIn(-1f, 1f)
                         }
-                        computeDftSpectrum(samples, spectrum)
+                        SignalDsp.spectrum(samples, spectrum.size).copyInto(spectrum)
                         rawRms = totalAmp * 0.78f
                     }
                 }
@@ -499,6 +418,7 @@ class AudioAnalyzerEngine {
 
             config.audioSource == AudioSourceMode.SWEEP -> {
                 if (config.audibleTone) {
+                    origin = SignalOrigin.SYNTHETIC
                     phase += dt * (2.2f + config.sweepSpeed * 5.2f)
                     val sweep = 0.5f + 0.5f * sin(phase * 0.38).toFloat()
                     pitchHz = 95f + sweep * 760f
@@ -517,6 +437,7 @@ class AudioAnalyzerEngine {
 
             config.audioSource == AudioSourceMode.HARMONY -> {
                 if (config.audibleTone) {
+                    origin = SignalOrigin.SYNTHETIC
                     phase += dt * (2.2f + config.sweepSpeed * 5.2f)
                     val base = config.sineFrequencyHz
                     pitchHz = base
@@ -537,6 +458,7 @@ class AudioAnalyzerEngine {
 
             else -> {
                 if (config.audibleTone) {
+                    origin = SignalOrigin.SYNTHETIC
                     phase += dt * (2.2f + config.sweepSpeed * 5.2f)
                     pitchHz = config.sineFrequencyHz
                     val amp = (config.sineAmplitude * config.reactivity).coerceIn(0.1f, 1f)
@@ -562,15 +484,12 @@ class AudioAnalyzerEngine {
             gainAuto = gainAuto * 0.92f + targetGain * 0.08f
         }
 
-        val perBand = (spectrum.size / bands.size).coerceAtLeast(1)
         for (b in bands.indices) {
+            val start = b * spectrum.size / bands.size
+            val end = (b + 1) * spectrum.size / bands.size
             var sum = 0f
-            val start = b * perBand
-            for (k in 0 until perBand) {
-                val idx = (start + k).coerceAtMost(spectrum.size - 1)
-                sum += spectrum[idx]
-            }
-            bands[b] = (sum / perBand).coerceIn(0f, 1f)
+            for (k in start until end) sum += spectrum[k]
+            bands[b] = (sum / (end - start).coerceAtLeast(1)).coerceIn(0f, 1f)
         }
 
         val energyDelta = (rawRms - lastEnergy).coerceAtLeast(0f)
@@ -578,14 +497,10 @@ class AudioAnalyzerEngine {
         val isBeat = energyDelta > 0.09f || (playerPlaying && rawRms > 0.68f && beatSmooth < 0.4f)
         beatSmooth = max(beatSmooth * 0.88f, if (isBeat) 1f else rawRms * 0.85f)
 
-        val peakDb = if (rawRms > 0.001f) {
-            (20.0 * log10(rawRms.toDouble())).toFloat().coerceIn(-60f, 0f)
-        } else {
-            -60f
-        }
-
-        val left = (bands.take(6).average().toFloat() * 1.1f).coerceIn(0f, 1f)
-        val right = (bands.drop(6).average().toFloat() * 1.15f + rawRms * 0.2f).coerceIn(0f, 1f)
+        // Physical measurements use pre-visual-gain PCM. Duplicate mono, never fabricate L/R.
+        val peakDb = SignalDsp.rmsDbfs(measuredRms)
+        val level = if (origin == SignalOrigin.MIC_MONO || origin == SignalOrigin.PLAYER_MONO) measuredRms
+            else rawRms
         val normFreq = ((pitchHz - 60f) / 940f).coerceIn(0f, 1f)
 
         return AudioFrame(
@@ -599,10 +514,11 @@ class AudioAnalyzerEngine {
             beatEnergy = beatSmooth,
             isBeat = isBeat,
             normalizedFreq = normFreq,
-            stereoLeft = left,
-            stereoRight = right,
+            stereoLeft = level,
+            stereoRight = level,
             isMicActive = micRunning,
             timestampMs = timestampMs,
+            signalOrigin = origin,
         )
     }
 
@@ -619,6 +535,7 @@ class AudioAnalyzerEngine {
         stopMic()
         stopTone()
         clearPlaybackPcm()
+        playbackWorker.shutdownNow()
     }
 
     private fun sampleWaveformAt(waveform: List<Float>, progress: Float): Float {
@@ -644,14 +561,6 @@ class AudioAnalyzerEngine {
     }
 
     companion object {
-        private val NOTE_NAMES = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
-
-        fun hzToNoteName(hz: Float): String {
-            if (hz < 30f || hz.isNaN()) return "--"
-            val midi = (69.0 + 12.0 * (ln(hz / 440.0) / ln(2.0))).toInt()
-            val noteIndex = ((midi % 12) + 12) % 12
-            val octave = (midi / 12) - 1
-            return "${NOTE_NAMES[noteIndex]}$octave"
-        }
+        fun hzToNoteName(hz: Float): String = SignalDsp.noteName(hz)
     }
 }

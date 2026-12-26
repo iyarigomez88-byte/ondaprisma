@@ -109,8 +109,8 @@ class FirebaseLyricsAiRepository : LyricsAiRepository {
         durationMs: Long,
         onPartialUpdate: (String) -> Unit,
     ): LyricsAiResult {
-        val durationSec = (durationMs / 1_000L).coerceIn(20L, 600L)
-        val linesCount = (durationSec / 4L).coerceIn(10L, 28L)
+        val durationSec = ((durationMs + 999L) / 1_000L).coerceAtLeast(1L)
+        val linesCount = (durationSec / 4L).coerceIn(1L, 28L)
         val cleanTitle = title.ifBlank { "Pista musical" }
         val cleanArtist = artist.ifBlank { "Artista" }
 

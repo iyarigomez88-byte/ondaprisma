@@ -37,6 +37,8 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material3.Icon
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -92,6 +94,7 @@ fun OndaPrismaApp(
     val snackbarHostState = remember { SnackbarHostState() }
     var micRequestForKaraoke by remember { mutableStateOf(false) }
     var showBrandSplash by remember { mutableStateOf(true) }
+    var aiConsentTrackId by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         val hasMic = ContextCompat.checkSelfPermission(
@@ -172,6 +175,24 @@ fun OndaPrismaApp(
         secondaryAccent = palette.secondaryAccent,
         tertiaryAccent = palette.tertiaryAccent,
     ) {
+        val consentTrack = state.tracks.firstOrNull { it.id == aiConsentTrackId }
+        if (consentTrack != null) {
+            AlertDialog(
+                onDismissRequest = { aiConsentTrackId = null },
+                title = { Text("Generar letra original con Gemini") },
+                text = { Text("Se enviarán el título, artista y duración de «${consentTrack.title}» a Firebase AI/Gemini. No se envía el audio. La letra será original y sus tiempos son aproximados; puede requerir edición manual. Si ya hay una letra guardada, se reemplazará al recibir una respuesta válida.") },
+                confirmButton = {
+                    TextButton(
+                        enabled = state.activeTrackId == consentTrack.id && !state.lyricsAiBanner.isGenerating,
+                        onClick = {
+                            aiConsentTrackId = null
+                            viewModel.requestAiLyricsForActiveTrack(consentTrack.id)
+                        },
+                    ) { Text("Generar") }
+                },
+                dismissButton = { TextButton(onClick = { aiConsentTrackId = null }) { Text("Cancelar") } },
+            )
+        }
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val useRail = maxWidth >= 600.dp
 
@@ -300,7 +321,7 @@ fun OndaPrismaApp(
                                 onVolumeChange = viewModel::setVolume,
                                 onSpeedChange = viewModel::setPlaybackSpeed,
                                 onOpenKaraoke = { viewModel.selectTab(AppTab.KARAOKE) },
-                                onRetryAiLyrics = { viewModel.requestAiLyricsForActiveTrack(isAuto = false) },
+                                onRetryAiLyrics = { aiConsentTrackId = state.activeTrack.id },
                                 onDismissAiBanner = viewModel::dismissLyricsAiNotice,
                             )
 
@@ -313,7 +334,7 @@ fun OndaPrismaApp(
                                     lyricsPickerLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
                                 },
                                 onOpenEditor = { viewModel.setLyricsEditorVisible(true) },
-                                onRequestAiLyrics = { viewModel.requestAiLyricsForActiveTrack(isAuto = false) },
+                                onRequestAiLyrics = { aiConsentTrackId = state.activeTrack.id },
                                 onDismissAiBanner = viewModel::dismissLyricsAiNotice,
                                 onToggleVocalMic = {
                                     if (state.karaokeVocalMonitor) {

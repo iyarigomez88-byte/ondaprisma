@@ -114,7 +114,7 @@ fun PlayerScreen(
                         color = MaterialTheme.colorScheme.onBackground,
                     )
                     Text(
-                        text = "100% local en tu dispositivo • Onda real y Karaoke",
+                        text = "Audio local • visualización y karaoke",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -241,7 +241,7 @@ fun PlayerScreen(
                         )
                     }
 
-                    // Live automatic Gemini lyrics status banner
+                    // Gemini lyrics status banner
                     val aiBanner = state.lyricsAiBanner
                     if (aiBanner.showNotice) {
                         Surface(
@@ -319,9 +319,17 @@ fun PlayerScreen(
                         }
                     }
 
-                    // Real decoded waveform scrub bar
+                    Text(
+                        text = state.audioFrame.signalOrigin.label + " • " + when {
+                            active.sourceType == TrackSourceType.DEMO_SYNTH -> "Demo sintetizada"
+                            active.waveformEstimated -> "Envolvente no verificada"
+                            else -> "Envolvente analizada"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     WaveformSeekBar(
-                        waveform = active.waveform,
+                        waveform = if (active.waveformEstimated && active.sourceType != TrackSourceType.DEMO_SYNTH) emptyList() else active.waveform,
                         progress = state.progressFraction,
                         palette = palette,
                         onSeekFraction = onSeekFraction,

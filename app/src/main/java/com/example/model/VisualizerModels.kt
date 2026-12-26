@@ -72,6 +72,8 @@ data class AudioTrackItem(
     val waveform: List<Float> = emptyList(),
     val lyrics: List<LyricLine> = emptyList(),
     val rawLrc: String = "",
+    val waveformEstimated: Boolean = true,
+    val lyricsEstimated: Boolean = false,
 )
 
 @Immutable
@@ -344,6 +346,14 @@ data class SavedPreset(
     val config: VisualizerConfig,
 )
 
+enum class SignalOrigin(val label: String, val measured: Boolean = false) {
+    IDLE("Sin señal"),
+    PLAYER_MONO("PCM real • mono", true),
+    MIC_MONO("Micrófono • mono", true),
+    SYNTHETIC("Sintetizador"),
+    ESTIMATED("Animación estimada"),
+}
+
 class AudioFrame(
     val samples: FloatArray,
     val spectrum: FloatArray,
@@ -359,6 +369,7 @@ class AudioFrame(
     val stereoRight: Float,
     val isMicActive: Boolean,
     val timestampMs: Long,
+    val signalOrigin: SignalOrigin = SignalOrigin.IDLE,
 ) {
     companion object {
         const val SAMPLE_COUNT = 128

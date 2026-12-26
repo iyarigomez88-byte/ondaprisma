@@ -89,6 +89,21 @@ fun VisualizerScreen(
             palette = palette,
         )
 
+        if (!state.config.showHud || state.isFullscreen) {
+            Surface(
+                modifier = Modifier.align(Alignment.TopStart).padding(12.dp),
+                color = Color.Black.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text(
+                    text = state.audioFrame.signalOrigin.label,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                )
+            }
+        }
+
         // Subtle tap-to-exit overlay button when fullscreen
         if (state.isFullscreen) {
             IconButton(
@@ -378,10 +393,19 @@ private fun StageHeaderHud(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    HudChip("${state.audioFrame.pitchHz.toInt()} Hz", palette.primaryAccent)
-                    HudChip(state.audioFrame.noteName, palette.secondaryAccent)
-                    HudChip("${state.audioFrame.peakDb.toInt()} dB", palette.tertiaryAccent)
+                    if (state.audioFrame.pitchHz > 0f) {
+                        HudChip("${state.audioFrame.pitchHz.toInt()} Hz", palette.primaryAccent)
+                        HudChip(state.audioFrame.noteName, palette.secondaryAccent)
+                    }
+                    if (state.audioFrame.signalOrigin.measured) {
+                        HudChip("RMS ${state.audioFrame.peakDb.toInt()} dBFS", palette.tertiaryAccent)
+                    }
                 }
+                Text(
+                    text = state.audioFrame.signalOrigin.label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.primaryAccent,
+                )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = if (state.config.audioSource == AudioSourceMode.PLAYER) {

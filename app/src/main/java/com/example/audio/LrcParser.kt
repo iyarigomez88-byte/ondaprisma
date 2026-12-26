@@ -25,6 +25,8 @@ object LrcParser {
         val cleaned = stripCodeFences(raw)
         if (cleaned.isBlank()) return emptyList()
 
+        val offsetMs = Regex("""(?im)^\[offset:([+-]?\d+)]$""").find(cleaned)
+            ?.groupValues?.get(1)?.toLongOrNull()?.coerceIn(-600_000L, 600_000L) ?: 0L
         val timedLines = mutableListOf<LyricLine>()
         val untimedLines = mutableListOf<String>()
 
@@ -49,9 +51,10 @@ object LrcParser {
                             2 -> (fracRaw.toLongOrNull() ?: 0L) * 10L
                             else -> fracRaw.take(3).toLongOrNull() ?: 0L
                         }
-                        val rawTimeMs = (minutes * 60_000L) + (seconds * 1_000L) + millis
+                        if (seconds !in 0L..59L) continue
+                        val rawTimeMs = (minutes * 60_000L) + (seconds * 1_000L) + millis + offsetMs
                         val safeTimeMs = if (fallbackDurationMs > 0L) {
-                            rawTimeMs.coerceIn(0L, (fallbackDurationMs - 500L).coerceAtLeast(0L))
+                            rawTimeMs.coerceIn(0L, fallbackDurationMs)
                         } else {
                             rawTimeMs.coerceAtLeast(0L)
                         }
@@ -68,9 +71,9 @@ object LrcParser {
         }
 
         // Convert plain text lyrics into evenly spaced karaoke lines based on track duration
-        val safeDuration = fallbackDurationMs.coerceAtLeast(15_000L)
+        val safeDuration = fallbackDurationMs.takeIf { it > 0L } ?: 180_000L
         val leadInMs = (safeDuration * 0.04f).toLong().coerceAtMost(4_000L)
-        val usableMs = (safeDuration - leadInMs * 2L).coerceAtLeast(10_000L)
+        val usableMs = (safeDuration - leadInMs * 2L).coerceAtLeast(1L)
         val step = usableMs / untimedLines.size.coerceAtLeast(1)
         return untimedLines.mapIndexed { index, text ->
             LyricLine(
@@ -105,7 +108,7 @@ object LrcParser {
 
     fun findActiveIndex(lines: List<LyricLine>, positionMs: Long): Int {
         if (lines.isEmpty()) return -1
-        var active = 0
+        var active = -1
         for (i in lines.indices) {
             if (lines[i].timeMs <= positionMs) {
                 active = i

@@ -131,6 +131,13 @@ fun KaraokeScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (active.lyricsEstimated && lyrics.isNotEmpty()) {
+                            Text(
+                                text = "Tiempos aproximados • ajusta en el editor",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.secondaryAccent,
+                            )
+                        }
                         Text(
                             text = "${LrcParser.formatClock(state.positionMs)} / ${LrcParser.formatClock(state.durationMs)} • ${lyrics.size} líneas",
                             style = MaterialTheme.typography.labelSmall,
