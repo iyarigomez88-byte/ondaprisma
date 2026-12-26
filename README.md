@@ -74,7 +74,7 @@ keytool -genkeypair -keystore debug.keystore -storepass android -alias androidde
 bash gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
-El pipeline Android QA intenta ejecutar estas tareas y conservar los resultados de pruebas y el APK debug. El primer build deberá confirmar SDK, dependencias, configuración y compatibilidad reales. Un APK debug usa firma de pruebas; no reemplaza directamente una instalación con otra firma.
+El pipeline Android QA ejecuta también un job JVM independiente del SDK, con las mismas fuentes SignalDsp/WavEnvelope y sus 10 pruebas JUnit. En una máquina con Java y Maven: `python scripts/test-dsp.py`. El job Android conserva resultados y APK debug si su compilación termina correctamente. El primer build deberá confirmar SDK, dependencias, configuración y compatibilidad reales. Un APK debug usa firma de pruebas; no reemplaza directamente una instalación con otra firma.
 
 ## Roadmap de ingeniería
 

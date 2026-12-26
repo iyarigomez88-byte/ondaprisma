@@ -20,6 +20,7 @@ Una arquitectura evolutiva: medir → validar → crear → compartir. Las etapa
 python scripts/doctor.py
 python scripts/doctor.py --json
 python scripts/doctor.py --strict
+python scripts/test-dsp.py # requiere Maven y Java, no Android SDK
 bash gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
