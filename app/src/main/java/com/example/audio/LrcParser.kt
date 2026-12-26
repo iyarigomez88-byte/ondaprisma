@@ -10,8 +10,19 @@ import kotlin.math.sin
 object LrcParser {
     private val TIMESTAMP_REGEX = Regex("""\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?]""")
 
+    fun stripCodeFences(raw: String): String {
+        val normalized = raw.replace("\r\n", "\n").replace("\r", "\n").trim()
+        val fenceRegex = Regex("""^```[a-zA-Z0-9_-]*\n?|\n?```$""")
+        return normalized
+            .replace(fenceRegex, "")
+            .lines()
+            .filterNot { it.trim().startsWith("```") }
+            .joinToString("\n")
+            .trim()
+    }
+
     fun parse(raw: String, fallbackDurationMs: Long = 180_000L): List<LyricLine> {
-        val cleaned = raw.replace("\r\n", "\n").replace("\r", "\n")
+        val cleaned = stripCodeFences(raw)
         if (cleaned.isBlank()) return emptyList()
 
         val timedLines = mutableListOf<LyricLine>()
@@ -38,8 +49,13 @@ object LrcParser {
                             2 -> (fracRaw.toLongOrNull() ?: 0L) * 10L
                             else -> fracRaw.take(3).toLongOrNull() ?: 0L
                         }
-                        val timeMs = (minutes * 60_000L) + (seconds * 1_000L) + millis
-                        timedLines.add(LyricLine(timeMs = timeMs, text = lyricText, isTimestamped = true))
+                        val rawTimeMs = (minutes * 60_000L) + (seconds * 1_000L) + millis
+                        val safeTimeMs = if (fallbackDurationMs > 0L) {
+                            rawTimeMs.coerceIn(0L, (fallbackDurationMs - 500L).coerceAtLeast(0L))
+                        } else {
+                            rawTimeMs.coerceAtLeast(0L)
+                        }
+                        timedLines.add(LyricLine(timeMs = safeTimeMs, text = lyricText, isTimestamped = true))
                     }
                 }
             } else {

@@ -125,7 +125,7 @@ class FirebaseLyricsAiRepository : LyricsAiRepository {
         """.trimIndent()
 
         return try {
-            val lrcText = runWithFallback { model ->
+            val rawText = runWithFallback { model ->
                 val buffer = StringBuilder()
                 model.generateContentStream(prompt).collect { chunk ->
                     val delta = chunk.text
@@ -135,7 +135,8 @@ class FirebaseLyricsAiRepository : LyricsAiRepository {
                     }
                 }
                 buffer.toString()
-            }.trim()
+            }
+            val lrcText = com.example.audio.LrcParser.stripCodeFences(rawText)
 
             if (lrcText.isBlank()) {
                 LyricsAiResult.Error("Gemini devolvió una respuesta vacía. Intenta de nuevo.")

@@ -6,6 +6,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -25,6 +27,7 @@ fun WaveformSeekBar(
 ) {
     val bars = if (waveform.isNotEmpty()) waveform else List(64) { 0.35f }
     val clampedProgress = progress.coerceIn(0f, 1f)
+    val latestOnSeek by rememberUpdatedState(onSeekFraction)
 
     Canvas(
         modifier = modifier
@@ -32,18 +35,23 @@ fun WaveformSeekBar(
             .height(64.dp)
             .pointerInput(Unit) {
                 detectTapGestures { offset ->
-                    val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                    onSeekFraction(frac)
+                    if (size.width > 0) {
+                        val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        latestOnSeek(frac)
+                    }
                 }
             }
             .pointerInput(Unit) {
                 detectHorizontalDragGestures { change, _ ->
-                    change.consume()
-                    val frac = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                    onSeekFraction(frac)
+                    if (size.width > 0) {
+                        change.consume()
+                        val frac = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        latestOnSeek(frac)
+                    }
                 }
             }
     ) {
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
         val count = bars.size
         val gap = 3.dp.toPx()
         val barW = ((size.width - gap * (count - 1)) / count).coerceAtLeast(2f)

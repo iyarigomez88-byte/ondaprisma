@@ -21,7 +21,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.MusicNote
@@ -47,6 +49,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -84,6 +87,8 @@ fun PlayerScreen(
     onVolumeChange: (Float) -> Unit,
     onSpeedChange: (Float) -> Unit,
     onOpenKaraoke: () -> Unit,
+    onRetryAiLyrics: () -> Unit,
+    onDismissAiBanner: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val active = state.activeTrack
@@ -234,6 +239,84 @@ fun PlayerScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                    }
+
+                    // Live automatic Gemini lyrics status banner
+                    val aiBanner = state.lyricsAiBanner
+                    if (aiBanner.showNotice) {
+                        Surface(
+                            color = if (aiBanner.isError) {
+                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f)
+                            } else {
+                                palette.primaryAccent.copy(alpha = 0.14f)
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    width = 1.dp,
+                                    color = if (aiBanner.isError) {
+                                        MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
+                                    } else {
+                                        palette.primaryAccent.copy(alpha = 0.45f)
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                )
+                                .testTag("player_ai_lyrics_banner"),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (aiBanner.isGenerating) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = palette.primaryAccent,
+                                    )
+                                } else if (aiBanner.isError) {
+                                    Icon(
+                                        Icons.Rounded.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                Text(
+                                    text = aiBanner.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (aiBanner.isError) {
+                                        MaterialTheme.colorScheme.onErrorContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (aiBanner.isError) {
+                                    TextButton(
+                                        onClick = onRetryAiLyrics,
+                                        modifier = Modifier.testTag("player_retry_ai_lyrics"),
+                                    ) {
+                                        Text("Reintentar", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                    IconButton(
+                                        onClick = onDismissAiBanner,
+                                        modifier = Modifier.testTag("player_dismiss_ai_banner"),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Close,
+                                            contentDescription = stringResource(R.string.cd_dismiss),
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // Real decoded waveform scrub bar

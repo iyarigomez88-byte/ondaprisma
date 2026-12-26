@@ -94,6 +94,11 @@ fun OndaPrismaApp(
     var showBrandSplash by remember { mutableStateOf(true) }
 
     LaunchedEffect(Unit) {
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        viewModel.syncInitialMicPermission(hasMic)
         delay(2200L)
         showBrandSplash = false
     }
@@ -106,12 +111,12 @@ fun OndaPrismaApp(
         }
     }
 
-    // Back gesture returns from fullscreen or secondary tabs cleanly
-    BackHandler(enabled = state.isFullscreen || state.activeTab != AppTab.STAGE) {
+    // Back gesture returns from fullscreen or secondary tabs to Reproductor (first tab)
+    BackHandler(enabled = state.isFullscreen || state.activeTab != AppTab.PLAYER) {
         if (state.isFullscreen) {
             viewModel.toggleFullscreen()
         } else {
-            viewModel.selectTab(AppTab.STAGE)
+            viewModel.selectTab(AppTab.PLAYER)
         }
     }
 
@@ -295,6 +300,8 @@ fun OndaPrismaApp(
                                 onVolumeChange = viewModel::setVolume,
                                 onSpeedChange = viewModel::setPlaybackSpeed,
                                 onOpenKaraoke = { viewModel.selectTab(AppTab.KARAOKE) },
+                                onRetryAiLyrics = { viewModel.requestAiLyricsForActiveTrack(isAuto = false) },
+                                onDismissAiBanner = viewModel::dismissLyricsAiNotice,
                             )
 
                             AppTab.KARAOKE -> KaraokeScreen(
@@ -306,7 +313,7 @@ fun OndaPrismaApp(
                                     lyricsPickerLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
                                 },
                                 onOpenEditor = { viewModel.setLyricsEditorVisible(true) },
-                                onRequestAiLyrics = viewModel::requestAiLyricsForActiveTrack,
+                                onRequestAiLyrics = { viewModel.requestAiLyricsForActiveTrack(isAuto = false) },
                                 onDismissAiBanner = viewModel::dismissLyricsAiNotice,
                                 onToggleVocalMic = {
                                     if (state.karaokeVocalMonitor) {
@@ -318,6 +325,22 @@ fun OndaPrismaApp(
                                 onAdjustOffset = viewModel::adjustLyricOffset,
                                 onResetOffset = viewModel::resetLyricOffset,
                                 onAdjustFontScale = viewModel::adjustKaraokeFontScale,
+                            )
+                        }
+                        if (useRail && !state.isFullscreen) {
+                            AnimatedRainbowText(
+                                text = stringResource(R.string.brand_header_subtitle),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    letterSpacing = 0.5.sp,
+                                ),
+                                colors = palette.colors,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 8.dp)
+                                    .testTag("footer_brand_credit_rail"),
                             )
                         }
                     }

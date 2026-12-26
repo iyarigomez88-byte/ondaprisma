@@ -73,6 +73,7 @@
     <string name="cd_toggle_freeze">Pausar o reanudar onda</string>
     <string name="cd_toggle_tone">Activar o silenciar sonido sinusoidal</string>
     <string name="cd_close_panel">Cerrar panel</string>
+    <string name="cd_dismiss">Cerrar aviso</string>
     <string name="cd_delete_preset">Eliminar escena</string>
     <string name="cd_delete_track">Quitar pista de la lista</string>
     <string name="cd_mic_button">Usar micrófono</string>

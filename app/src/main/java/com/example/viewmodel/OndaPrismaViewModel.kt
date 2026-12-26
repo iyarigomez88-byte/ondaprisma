@@ -29,6 +29,7 @@ import com.example.model.VuColorMode
 import com.example.model.VuLayout
 import com.example.model.WaveShape
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -43,7 +44,7 @@ import java.util.UUID
 
 @Immutable
 data class StudioUiState(
-    val activeTab: AppTab = AppTab.STAGE,
+    val activeTab: AppTab = AppTab.PLAYER,
     val config: VisualizerConfig = VisualizerConfig(audioSource = AudioSourceMode.PLAYER),
     val presets: List<SavedPreset> = emptyList(),
     val tracks: List<AudioTrackItem> = emptyList(),
@@ -102,12 +103,18 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
     private val storage = OndaPrismaStorage(application)
     private val lyricsAiRepository: LyricsAiRepository = FirebaseLyricsAiRepository()
     private val audioEngine = AudioAnalyzerEngine()
+    private var activeLyricsJob: Job? = null
+    private val attemptedAutoLyricsIds = mutableSetOf<String>()
 
     private val mediaController = MediaPlayerController(
         context = application,
         onCompletion = { handleTrackCompleted() },
         onError = { msg ->
+            audioEngine.clearPlaybackPcm()
             _uiState.update { it.copy(isPlaying = false, statusMessage = msg) }
+        },
+        onAudioCapture = { wave, fft, rateHz ->
+            audioEngine.feedPlaybackPcm(wave, fft, rateHz)
         },
     )
 
@@ -297,13 +304,19 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                 _uiState.update { it.copy(isPlaying = true, isFrozen = false) }
             } else if (state.isPlaying) {
                 mediaController.pause()
+                audioEngine.clearPlaybackPcm()
                 _uiState.update { it.copy(isPlaying = false) }
             } else {
+                mediaController.refreshVisualizerAttachment()
                 mediaController.play()
                 _uiState.update { it.copy(isPlaying = true, isFrozen = false) }
             }
         } else {
-            _uiState.update { it.copy(isPlaying = !it.isPlaying, isFrozen = false) }
+            val nextPlaying = !state.isPlaying
+            if (!nextPlaying) {
+                audioEngine.clearPlaybackPcm()
+            }
+            _uiState.update { it.copy(isPlaying = nextPlaying, isFrozen = false) }
         }
     }
 
@@ -321,8 +334,13 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                 lyricsAiBanner = LyricsAiBannerState(),
             )
         }
+        audioEngine.clearPlaybackPcm()
         if (target.sourceType == TrackSourceType.LOCAL_FILE && target.uriString != null) {
             mediaController.prepareAndPlay(target.uriString, startPositionMs = 0L, autoPlay = true)
+            mediaController.refreshVisualizerAttachment()
+            if (target.lyrics.isEmpty() && target.id !in attemptedAutoLyricsIds) {
+                requestAiLyricsForActiveTrack(isAuto = true)
+            }
         } else {
             mediaController.pause()
         }
@@ -378,6 +396,7 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                 if (idx in 0 until state.tracks.lastIndex) {
                     skipNext()
                 } else {
+                    audioEngine.clearPlaybackPcm()
                     _uiState.update { it.copy(isPlaying = false, positionMs = 0L) }
                 }
             }
@@ -423,6 +442,7 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
         val remaining = current.tracks.filterNot { it.id == trackId }
         if (current.activeTrackId == trackId && remaining.isNotEmpty()) {
             mediaController.release()
+            audioEngine.clearPlaybackPcm()
             _uiState.update {
                 it.copy(
                     tracks = remaining,
@@ -435,6 +455,7 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
         } else {
             _uiState.update { it.copy(tracks = remaining) }
         }
+        attemptedAutoLyricsIds.remove(trackId)
         storage.saveLocalTracks(_uiState.value.tracks)
     }
 
@@ -505,8 +526,12 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                 )
             }
             storage.saveLocalTracks(_uiState.value.tracks)
+            audioEngine.clearPlaybackPcm()
             firstNew.uriString?.let { uriStr ->
                 mediaController.prepareAndPlay(uriStr, startPositionMs = 0L, autoPlay = true)
+            }
+            if (firstNew.lyrics.isEmpty()) {
+                requestAiLyricsForActiveTrack(isAuto = true)
             }
         }
     }
@@ -550,9 +575,14 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun requestAiLyricsForActiveTrack() {
+    fun requestAiLyricsForActiveTrack(isAuto: Boolean = false) {
         val active = _uiState.value.activeTrack
-        if (_uiState.value.lyricsAiBanner.isGenerating) return
+        val targetTrackId = active.id
+        if (isAuto && targetTrackId in attemptedAutoLyricsIds) return
+        if (!isAuto && _uiState.value.lyricsAiBanner.isGenerating) return
+
+        attemptedAutoLyricsIds.add(targetTrackId)
+        activeLyricsJob?.cancel()
 
         _uiState.update {
             it.copy(
@@ -560,12 +590,16 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                     showNotice = true,
                     isGenerating = true,
                     isError = false,
-                    message = "Generando letra karaoke sincronizada con Gemini...",
+                    message = if (isAuto) {
+                        "Sacando letra automáticamente con Gemini..."
+                    } else {
+                        "Generando letra karaoke sincronizada con Gemini..."
+                    },
                 )
             )
         }
 
-        viewModelScope.launch {
+        activeLyricsJob = viewModelScope.launch {
             when (
                 val res = lyricsAiRepository.generateKaraokeLyricsLrc(
                     title = active.title,
@@ -576,45 +610,55 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                 is LyricsAiResult.Success -> {
                     val parsed = LrcParser.parse(res.lrcText, active.durationMs)
                     if (parsed.isEmpty()) {
+                        if (_uiState.value.activeTrackId == targetTrackId) {
+                            _uiState.update {
+                                it.copy(
+                                    lyricsAiBanner = LyricsAiBannerState(
+                                        showNotice = true,
+                                        isGenerating = false,
+                                        isError = true,
+                                        message = "No se pudieron interpretar las líneas LRC devueltas por Gemini.",
+                                    )
+                                )
+                            }
+                        }
+                    } else {
+                        storage.saveLyricsForTrack(targetTrackId, res.lrcText)
+                        _uiState.update { current ->
+                            val updated = current.tracks.map { item ->
+                                if (item.id == targetTrackId) {
+                                    item.copy(rawLrc = res.lrcText, lyrics = parsed)
+                                } else {
+                                    item
+                                }
+                            }
+                            val isStillActive = current.activeTrackId == targetTrackId
+                            current.copy(
+                                tracks = updated,
+                                lyricsAiBanner = if (isStillActive) LyricsAiBannerState() else current.lyricsAiBanner,
+                                statusMessage = if (isStillActive) {
+                                    "Letra karaoke lista con Gemini (${parsed.size} líneas)."
+                                } else {
+                                    current.statusMessage
+                                },
+                            )
+                        }
+                        storage.saveLocalTracks(_uiState.value.tracks)
+                    }
+                }
+
+                is LyricsAiResult.Error -> {
+                    if (_uiState.value.activeTrackId == targetTrackId) {
                         _uiState.update {
                             it.copy(
                                 lyricsAiBanner = LyricsAiBannerState(
                                     showNotice = true,
                                     isGenerating = false,
                                     isError = true,
-                                    message = "No se pudieron interpretar las líneas LRC devueltas por Gemini.",
+                                    message = res.message,
                                 )
                             )
                         }
-                    } else {
-                        storage.saveLyricsForTrack(active.id, res.lrcText)
-                        _uiState.update { current ->
-                            val updated = current.tracks.map { item ->
-                                if (item.id == active.id) {
-                                    item.copy(rawLrc = res.lrcText, lyrics = parsed)
-                                } else {
-                                    item
-                                }
-                            }
-                            current.copy(
-                                tracks = updated,
-                                lyricsAiBanner = LyricsAiBannerState(),
-                                statusMessage = "Letra karaoke generada con Gemini (${parsed.size} líneas).",
-                            )
-                        }
-                    }
-                }
-
-                is LyricsAiResult.Error -> {
-                    _uiState.update {
-                        it.copy(
-                            lyricsAiBanner = LyricsAiBannerState(
-                                showNotice = true,
-                                isGenerating = false,
-                                isError = true,
-                                message = res.message,
-                            )
-                        )
                     }
                 }
             }
@@ -633,9 +677,17 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(karaokeFontScale = (it.karaokeFontScale + delta).coerceIn(0.8f, 1.5f)) }
     }
 
+    fun syncInitialMicPermission(granted: Boolean) {
+        _uiState.update { it.copy(micPermissionGranted = granted) }
+        if (granted) {
+            mediaController.refreshVisualizerAttachment()
+        }
+    }
+
     fun onMicPermissionResult(granted: Boolean, forKaraoke: Boolean) {
         _uiState.update { it.copy(micPermissionGranted = granted) }
         if (granted) {
+            mediaController.refreshVisualizerAttachment()
             audioEngine.startMic()
             if (forKaraoke) {
                 _uiState.update { it.copy(karaokeVocalMonitor = true) }
@@ -717,6 +769,7 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
 
     override fun onCleared() {
         super.onCleared()
+        activeLyricsJob?.cancel()
         mediaController.release()
         audioEngine.release()
     }

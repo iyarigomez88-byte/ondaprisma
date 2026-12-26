@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.PlaybackParams
+import android.media.audiofx.Visualizer
 import android.net.Uri
 import android.os.Build
 import android.util.Log
@@ -14,8 +15,12 @@ class MediaPlayerController(
     private val context: Context,
     private val onCompletion: () -> Unit,
     private val onError: (String) -> Unit,
+    private val onAudioCapture: (waveform: ByteArray, fft: ByteArray?, samplingRateHz: Int) -> Unit = { _, _, _ -> },
 ) {
     private var player: MediaPlayer? = null
+    private var visualizer: Visualizer? = null
+    @Volatile
+    private var lastFft: ByteArray? = null
     private var currentUri: String? = null
     private var prepared = false
     private var volume = 0.85f
@@ -82,12 +87,15 @@ class MediaPlayerController(
                         ready.seekTo(startPositionMs.toInt().coerceIn(0, ready.duration))
                     }
                     applyPlaybackSpeedInternal(ready, playbackSpeed)
+                    attachVisualizer(ready.audioSessionId)
                     if (autoPlay) {
                         ready.start()
+                        setVisualizerEnabled(true)
                     }
                 }
                 setOnCompletionListener {
                     if (gen == prepareGeneration.get()) {
+                        setVisualizerEnabled(false)
                         this@MediaPlayerController.onCompletion()
                     }
                 }
@@ -95,6 +103,7 @@ class MediaPlayerController(
                     if (gen == prepareGeneration.get()) {
                         Log.e(TAG, "MediaPlayer error what=$what extra=$extra")
                         prepared = false
+                        releaseVisualizer()
                         this@MediaPlayerController.onError("No se pudo reproducir el archivo local (código $what).")
                     }
                     true
@@ -122,6 +131,86 @@ class MediaPlayerController(
         }
     }
 
+    /**
+     * Re-tries attaching Android Visualizer once RECORD_AUDIO permission is granted.
+     */
+    fun refreshVisualizerAttachment() {
+        val mp = player ?: return
+        if (!prepared || visualizer != null) return
+        try {
+            attachVisualizer(mp.audioSessionId)
+            setVisualizerEnabled(mp.isPlaying)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun attachVisualizer(audioSessionId: Int) {
+        releaseVisualizer()
+        if (audioSessionId == 0) return
+        try {
+            val v = Visualizer(audioSessionId).apply {
+                val range = Visualizer.getCaptureSizeRange()
+                val minCap = range.getOrNull(0) ?: 128
+                val maxCap = range.getOrNull(1) ?: 256
+                captureSize = maxCap.coerceAtLeast(minCap).coerceAtMost(256)
+                val maxRate = Visualizer.getMaxCaptureRate().coerceAtLeast(2_000)
+                setDataCaptureListener(
+                    object : Visualizer.OnDataCaptureListener {
+                        override fun onWaveFormDataCapture(
+                            visualizer: Visualizer?,
+                            waveform: ByteArray?,
+                            samplingRate: Int,
+                        ) {
+                            if (waveform != null && waveform.isNotEmpty()) {
+                                val hz = if (samplingRate > 0) samplingRate / 1000 else 44_100
+                                onAudioCapture(waveform, lastFft, hz)
+                            }
+                        }
+
+                        override fun onFftDataCapture(
+                            visualizer: Visualizer?,
+                            fft: ByteArray?,
+                            samplingRate: Int,
+                        ) {
+                            if (fft != null && fft.isNotEmpty()) {
+                                lastFft = fft.copyOf()
+                            }
+                        }
+                    },
+                    (maxRate / 2).coerceAtLeast(1_000),
+                    true,
+                    true,
+                )
+            }
+            visualizer = v
+            Log.d(TAG, "Visualizer attached to session=$audioSessionId")
+        } catch (e: Exception) {
+            // Gracefully fall back to waveform-driven reactivity if device/emulator blocks Visualizer
+            Log.w(TAG, "Visualizer unavailable; using fallback waveform reactivity", e)
+            releaseVisualizer()
+        }
+    }
+
+    private fun setVisualizerEnabled(enabled: Boolean) {
+        try {
+            visualizer?.enabled = enabled
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseVisualizer() {
+        lastFft = null
+        try {
+            visualizer?.enabled = false
+        } catch (_: Exception) {
+        }
+        try {
+            visualizer?.release()
+        } catch (_: Exception) {
+        }
+        visualizer = null
+    }
+
     fun hasLoaded(uriString: String): Boolean = prepared && currentUri == uriString
 
     fun play() {
@@ -129,6 +218,8 @@ class MediaPlayerController(
             if (prepared && player?.isPlaying == false) {
                 applyPlaybackSpeedInternal(player!!, playbackSpeed)
                 player?.start()
+                refreshVisualizerAttachment()
+                setVisualizerEnabled(true)
             }
         } catch (e: IllegalStateException) {
             Log.e(TAG, "play() failed", e)
@@ -140,6 +231,7 @@ class MediaPlayerController(
             if (prepared && player?.isPlaying == true) {
                 player?.pause()
             }
+            setVisualizerEnabled(false)
         } catch (e: IllegalStateException) {
             Log.e(TAG, "pause() failed", e)
         }
@@ -187,7 +279,6 @@ class MediaPlayerController(
                     mp.pause()
                 }
             } catch (_: Exception) {
-                // Keep default speed on codecs that reject speed adjustments
             }
         }
     }
@@ -195,6 +286,7 @@ class MediaPlayerController(
     private fun releasePlayerOnly() {
         prepared = false
         currentUri = null
+        releaseVisualizer()
         try {
             player?.setOnPreparedListener(null)
             player?.setOnCompletionListener(null)

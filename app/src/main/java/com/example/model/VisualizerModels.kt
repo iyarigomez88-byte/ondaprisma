@@ -37,8 +37,8 @@ enum class AudioSourceMode(val label: String) {
 }
 
 enum class AppTab(val label: String) {
-    STAGE("Escenario"),
     PLAYER("Reproductor"),
+    STAGE("Escenario"),
     KARAOKE("Karaoke"),
 }
 
