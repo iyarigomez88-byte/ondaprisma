@@ -306,7 +306,6 @@ class AudioAnalyzerEngine {
         isDemoTrack: Boolean,
     ): AudioFrame {
         val dt = dtSeconds.coerceIn(0.008f, 0.08f)
-        phase += dt * (2.2f + config.sweepSpeed * 5.2f)
 
         val samples = FloatArray(AudioFrame.SAMPLE_COUNT)
         val spectrum = FloatArray(AudioFrame.SPECTRUM_COUNT)
@@ -316,102 +315,129 @@ class AudioAnalyzerEngine {
         var rawRms = 0f
 
         when {
-            config.audioSource == AudioSourceMode.MICROPHONE && micRunning -> {
-                val src = micSamples
-                val gain = (if (config.smartGain) gainAuto else 1f) * config.reactivity * 1.6f
-                for (i in samples.indices) {
-                    samples[i] = (src[i] * gain).coerceIn(-1f, 1f)
+            config.audioSource == AudioSourceMode.MICROPHONE -> {
+                if (micRunning && micRms > 0.012f) {
+                    phase += dt * (2.2f + config.sweepSpeed * 5.2f)
+                    val src = micSamples
+                    val gain = (if (config.smartGain) gainAuto else 1f) * config.reactivity * 1.6f
+                    for (i in samples.indices) {
+                        samples[i] = (src[i] * gain).coerceIn(-1f, 1f)
+                    }
+                    val sp = micSpectrum
+                    for (i in spectrum.indices) {
+                        spectrum[i] = (sp[i] * gain * 1.4f).coerceIn(0f, 1f)
+                    }
+                    rawRms = (micRms * gain).coerceIn(0f, 1f)
+                    pitchHz = micPitchHz.coerceAtLeast(0f)
+                } else {
+                    // Completely flat and still when microphone is off or room is silent
+                    rawRms = 0f
+                    pitchHz = 0f
                 }
-                val sp = micSpectrum
-                for (i in spectrum.indices) {
-                    spectrum[i] = (sp[i] * gain * 1.4f).coerceIn(0f, 1f)
-                }
-                rawRms = (micRms * gain).coerceIn(0f, 1f)
-                pitchHz = micPitchHz.coerceAtLeast(0f)
             }
 
             config.audioSource == AudioSourceMode.PLAYER -> {
-                val waveAmp = sampleWaveformAt(playerWaveform, playerProgress)
-                val motion = if (playerPlaying) 1f else 0.14f
-                val env = (waveAmp * playerVolume * motion).coerceIn(0.04f, 1f)
-                val beatFactor = if (playerPlaying) {
-                    0.75f + 0.25f * abs(sin(phase * 1.35).toFloat())
-                } else {
-                    0.3f
-                }
-                val totalAmp = (env * beatFactor * config.reactivity).coerceIn(0.04f, 1f)
+                if (playerPlaying) {
+                    phase += dt * (2.2f + config.sweepSpeed * 5.2f)
+                    val waveAmp = sampleWaveformAt(playerWaveform, playerProgress)
+                    val env = (waveAmp * playerVolume).coerceIn(0.05f, 1f)
+                    val beatFactor = 0.75f + 0.25f * abs(sin(phase * 1.35).toFloat())
+                    val totalAmp = (env * beatFactor * config.reactivity).coerceIn(0.05f, 1f)
 
-                val synthFreq = if (isDemoTrack) {
-                    demoChordFreqAt(playerProgress)
-                } else {
-                    110f + waveAmp * 460f + 90f * sin(phase * 0.4).toFloat()
-                }
-                pitchHz = synthFreq
+                    val synthFreq = if (isDemoTrack) {
+                        demoChordFreqAt(playerProgress)
+                    } else {
+                        110f + waveAmp * 460f + 90f * sin(phase * 0.4).toFloat()
+                    }
+                    pitchHz = synthFreq
 
-                val cycles = (2.1f + (synthFreq / 240f)).coerceIn(1.8f, 6.5f)
-                val harm = config.harmonics
-                for (i in samples.indices) {
-                    val x = i.toFloat() / (samples.size - 1)
-                    val w = sin(x * 2.0 * PI * cycles + phase * 2.4).toFloat() * 0.72f +
-                        sin(x * 2.0 * PI * (cycles * 2.0) - phase * 1.8).toFloat() * (0.28f * harm) +
-                        sin(x * 2.0 * PI * (cycles * 3.0) + phase * 3.1).toFloat() * (0.18f * harm * waveAmp)
-                    samples[i] = (w * totalAmp).coerceIn(-1f, 1f)
+                    val cycles = (2.1f + (synthFreq / 240f)).coerceIn(1.8f, 6.5f)
+                    val harm = config.harmonics
+                    for (i in samples.indices) {
+                        val x = i.toFloat() / (samples.size - 1)
+                        val w = sin(x * 2.0 * PI * cycles + phase * 2.4).toFloat() * 0.72f +
+                            sin(x * 2.0 * PI * (cycles * 2.0) - phase * 1.8).toFloat() * (0.28f * harm) +
+                            sin(x * 2.0 * PI * (cycles * 3.0) + phase * 3.1).toFloat() * (0.18f * harm * waveAmp)
+                        samples[i] = (w * totalAmp).coerceIn(-1f, 1f)
+                    }
+                    for (k in spectrum.indices) {
+                        val f = k.toFloat() / (spectrum.size - 1)
+                        val bass = (1f - f).coerceAtLeast(0f) * waveAmp * 0.85f
+                        val mid = sin(f * PI).toFloat() * (0.5f + 0.5f * sin(phase * 2.0 + f * 7.0).toFloat()) * waveAmp
+                        val high = f * 0.45f * abs(sin(phase * 3.8 + f * 12.0).toFloat()) * harm
+                        spectrum[k] = ((bass * 0.65f + mid * 0.55f + high) * config.reactivity).coerceIn(0f, 1f)
+                    }
+                    rawRms = totalAmp * 0.78f
+                } else {
+                    // Completely flat and still when audio playback is stopped/paused
+                    rawRms = 0f
+                    pitchHz = 0f
                 }
-                for (k in spectrum.indices) {
-                    val f = k.toFloat() / (spectrum.size - 1)
-                    val bass = (1f - f).coerceAtLeast(0f) * waveAmp * 0.85f
-                    val mid = sin(f * PI).toFloat() * (0.5f + 0.5f * sin(phase * 2.0 + f * 7.0).toFloat()) * waveAmp
-                    val high = f * 0.45f * abs(sin(phase * 3.8 + f * 12.0).toFloat()) * harm
-                    spectrum[k] = ((bass * 0.65f + mid * 0.55f + high) * motion * config.reactivity).coerceIn(0f, 1f)
-                }
-                rawRms = totalAmp * 0.78f
             }
 
             config.audioSource == AudioSourceMode.SWEEP -> {
-                val sweep = 0.5f + 0.5f * sin(phase * 0.38).toFloat()
-                pitchHz = 95f + sweep * 760f
-                val cycles = 1.6f + sweep * 5.2f
-                val amp = (config.sineAmplitude * config.reactivity).coerceIn(0.1f, 1f)
-                for (i in samples.indices) {
-                    val x = i.toFloat() / (samples.size - 1)
-                    val w = sin(x * 2.0 * PI * cycles + phase * 2.8).toFloat() +
-                        config.harmonics * 0.35f * sin(x * 2.0 * PI * cycles * 2.0 - phase * 1.9).toFloat()
-                    samples[i] = (w * amp * 0.78f).coerceIn(-1f, 1f)
+                if (config.audibleTone) {
+                    phase += dt * (2.2f + config.sweepSpeed * 5.2f)
+                    val sweep = 0.5f + 0.5f * sin(phase * 0.38).toFloat()
+                    pitchHz = 95f + sweep * 760f
+                    val cycles = 1.6f + sweep * 5.2f
+                    val amp = (config.sineAmplitude * config.reactivity).coerceIn(0.1f, 1f)
+                    for (i in samples.indices) {
+                        val x = i.toFloat() / (samples.size - 1)
+                        val w = sin(x * 2.0 * PI * cycles + phase * 2.8).toFloat() +
+                            config.harmonics * 0.35f * sin(x * 2.0 * PI * cycles * 2.0 - phase * 1.9).toFloat()
+                        samples[i] = (w * amp * 0.78f).coerceIn(-1f, 1f)
+                    }
+                    fillSyntheticSpectrum(spectrum, sweep, amp, phase)
+                    rawRms = amp * 0.72f
+                } else {
+                    rawRms = 0f
+                    pitchHz = 0f
                 }
-                fillSyntheticSpectrum(spectrum, sweep, amp, phase)
-                rawRms = amp * 0.72f
             }
 
             config.audioSource == AudioSourceMode.HARMONY -> {
-                val base = config.sineFrequencyHz
-                pitchHz = base
-                val amp = (config.sineAmplitude * config.reactivity).coerceIn(0.1f, 1f)
-                val cycles = (1.5f + base / 220f).coerceIn(1.5f, 6.0f)
-                for (i in samples.indices) {
-                    val x = i.toFloat() / (samples.size - 1)
-                    val w = 0.55f * sin(x * 2.0 * PI * cycles + phase * 2.2).toFloat() +
-                        0.30f * sin(x * 2.0 * PI * cycles * 1.25 + phase * 2.75).toFloat() +
-                        0.22f * sin(x * 2.0 * PI * cycles * 1.5 - phase * 1.8).toFloat() +
-                        config.harmonics * 0.2f * sin(x * 2.0 * PI * cycles * 2.0 + phase * 3.4).toFloat()
-                    samples[i] = (w * amp * 0.85f).coerceIn(-1f, 1f)
+                if (config.audibleTone) {
+                    phase += dt * (2.2f + config.sweepSpeed * 5.2f)
+                    val base = config.sineFrequencyHz
+                    pitchHz = base
+                    val amp = (config.sineAmplitude * config.reactivity).coerceIn(0.1f, 1f)
+                    val cycles = (1.5f + base / 220f).coerceIn(1.5f, 6.0f)
+                    for (i in samples.indices) {
+                        val x = i.toFloat() / (samples.size - 1)
+                        val w = 0.55f * sin(x * 2.0 * PI * cycles + phase * 2.2).toFloat() +
+                            0.30f * sin(x * 2.0 * PI * cycles * 1.25 + phase * 2.75).toFloat() +
+                            0.22f * sin(x * 2.0 * PI * cycles * 1.5 - phase * 1.8).toFloat() +
+                            config.harmonics * 0.2f * sin(x * 2.0 * PI * cycles * 2.0 + phase * 3.4).toFloat()
+                        samples[i] = (w * amp * 0.85f).coerceIn(-1f, 1f)
+                    }
+                    fillSyntheticSpectrum(spectrum, (base / 900f).coerceIn(0.1f, 0.9f), amp, phase)
+                    rawRms = amp * 0.68f
+                } else {
+                    rawRms = 0f
+                    pitchHz = 0f
                 }
-                fillSyntheticSpectrum(spectrum, (base / 900f).coerceIn(0.1f, 0.9f), amp, phase)
-                rawRms = amp * 0.68f
             }
 
             else -> {
-                // Pure SINE mode (also fallback when mic permission not granted)
-                pitchHz = config.sineFrequencyHz
-                val amp = (config.sineAmplitude * config.reactivity).coerceIn(0.1f, 1f)
-                val cycles = (1.4f + pitchHz / 200f).coerceIn(1.4f, 7.0f)
-                for (i in samples.indices) {
-                    val x = i.toFloat() / (samples.size - 1)
-                    val w = sin(x * 2.0 * PI * cycles + phase * 2.6).toFloat() +
-                        config.harmonics * 0.28f * sin(x * 2.0 * PI * cycles * 2.0 + phase * 2.6).toFloat()
-                    samples[i] = (w * amp * 0.84f).coerceIn(-1f, 1f)
+                // Pure SINE mode stays flat unless audible tone is enabled
+                if (config.audibleTone) {
+                    phase += dt * (2.2f + config.sweepSpeed * 5.2f)
+                    pitchHz = config.sineFrequencyHz
+                    val amp = (config.sineAmplitude * config.reactivity).coerceIn(0.1f, 1f)
+                    val cycles = (1.4f + pitchHz / 200f).coerceIn(1.4f, 7.0f)
+                    for (i in samples.indices) {
+                        val x = i.toFloat() / (samples.size - 1)
+                        val w = sin(x * 2.0 * PI * cycles + phase * 2.6).toFloat() +
+                            config.harmonics * 0.28f * sin(x * 2.0 * PI * cycles * 2.0 + phase * 2.6).toFloat()
+                        samples[i] = (w * amp * 0.84f).coerceIn(-1f, 1f)
+                    }
+                    fillSyntheticSpectrum(spectrum, (pitchHz / 950f).coerceIn(0.05f, 0.95f), amp, phase)
+                    rawRms = amp * 0.64f
+                } else {
+                    rawRms = 0f
+                    pitchHz = 0f
                 }
-                fillSyntheticSpectrum(spectrum, (pitchHz / 950f).coerceIn(0.05f, 0.95f), amp, phase)
-                rawRms = amp * 0.64f
             }
         }
 

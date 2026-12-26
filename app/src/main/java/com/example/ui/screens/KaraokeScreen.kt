@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.TextDecrease
 import androidx.compose.material.icons.rounded.TextIncrease
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -169,25 +170,36 @@ fun KaraokeScreen(
                 }
             }
 
-            // Honest AI status banner when user taps "Letra con IA"
+            // Gemini AI status banner (loading / error)
             AnimatedVisibility(visible = state.lyricsAiBanner.showNotice) {
+                val isErr = state.lyricsAiBanner.isError
+                val borderColor = if (isErr) MaterialTheme.colorScheme.error else palette.secondaryAccent.copy(alpha = 0.7f)
+                val bgColor = if (isErr) Color(0xDD2E1218) else Color(0xDD1A1530)
                 Surface(
-                    color = Color(0xDD1A1530),
+                    color = bgColor,
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(1.dp, palette.secondaryAccent.copy(alpha = 0.6f), RoundedCornerShape(16.dp)),
+                        .border(1.dp, borderColor, RoundedCornerShape(16.dp)),
                 ) {
                     Row(
                         modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            tint = palette.secondaryAccent,
-                            modifier = Modifier.size(20.dp),
-                        )
+                        if (state.lyricsAiBanner.isGenerating) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = palette.secondaryAccent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        } else {
+                            Icon(
+                                Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = if (isErr) MaterialTheme.colorScheme.error else palette.secondaryAccent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = state.lyricsAiBanner.message,
@@ -195,11 +207,13 @@ fun KaraokeScreen(
                             color = Color.White,
                             modifier = Modifier.weight(1f),
                         )
-                        IconButton(
-                            onClick = onDismissAiBanner,
-                            modifier = Modifier.testTag("dismiss_ai_notice"),
-                        ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Cerrar", tint = Color.White)
+                        if (!state.lyricsAiBanner.isGenerating) {
+                            IconButton(
+                                onClick = onDismissAiBanner,
+                                modifier = Modifier.testTag("dismiss_ai_notice"),
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Cerrar", tint = Color.White)
+                            }
                         }
                     }
                 }

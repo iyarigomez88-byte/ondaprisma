@@ -77,6 +77,8 @@ data class AudioTrackItem(
 @Immutable
 data class LyricsAiBannerState(
     val showNotice: Boolean = false,
+    val isGenerating: Boolean = false,
+    val isError: Boolean = false,
     val message: String = "",
 )
 

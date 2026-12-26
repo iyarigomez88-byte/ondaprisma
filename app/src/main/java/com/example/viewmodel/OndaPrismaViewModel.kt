@@ -9,10 +9,10 @@ import com.example.audio.AudioAnalyzerEngine
 import com.example.audio.LrcParser
 import com.example.audio.MediaPlayerController
 import com.example.audio.WaveformExtractor
+import com.example.data.FirebaseLyricsAiRepository
 import com.example.data.LyricsAiRepository
 import com.example.data.LyricsAiResult
 import com.example.data.OndaPrismaStorage
-import com.example.data.UnprovisionedLyricsAiRepository
 import com.example.model.AppTab
 import com.example.model.AudioFrame
 import com.example.model.AudioSourceMode
@@ -100,7 +100,7 @@ data class StudioUiState(
 
 class OndaPrismaViewModel(application: Application) : AndroidViewModel(application) {
     private val storage = OndaPrismaStorage(application)
-    private val lyricsAiRepository: LyricsAiRepository = UnprovisionedLyricsAiRepository()
+    private val lyricsAiRepository: LyricsAiRepository = FirebaseLyricsAiRepository()
     private val audioEngine = AudioAnalyzerEngine()
 
     private val mediaController = MediaPlayerController(
@@ -113,8 +113,9 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _uiState = MutableStateFlow(
         StudioUiState(
+            config = storage.loadLastConfig().copy(audioSource = AudioSourceMode.PLAYER),
             presets = storage.loadPresets(),
-            tracks = listOf(loadDemoTrackWithSavedLyrics()),
+            tracks = listOf(loadDemoTrackWithSavedLyrics()) + storage.loadLocalTracks(),
             durationMs = 60_000L,
         )
     )
@@ -434,43 +435,79 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
         } else {
             _uiState.update { it.copy(tracks = remaining) }
         }
+        storage.saveLocalTracks(_uiState.value.tracks)
     }
 
-    fun importAudioUri(uri: Uri) {
+    fun importAudioUri(uri: Uri) = importAudioUris(listOf(uri))
+
+    fun importAudioUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val localUris = uris.filter { uri ->
+            val scheme = uri.scheme?.lowercase().orEmpty()
+            scheme == "content" || scheme == "file"
+        }
+        if (localUris.isEmpty()) {
+            _uiState.update {
+                it.copy(statusMessage = "Solo se permiten archivos de audio locales del dispositivo.")
+            }
+            return
+        }
+
         val app = getApplication<Application>()
         _uiState.update { it.copy(isImportingAudio = true, statusMessage = null) }
         viewModelScope.launch {
-            val meta = WaveformExtractor.extractMetadataAndWaveform(app, uri)
-            val id = "local_${uri.toString().hashCode()}"
-            val savedLyrics = storage.loadLyricsForTrack(id).orEmpty()
-            val track = AudioTrackItem(
-                id = id,
-                title = meta.title,
-                artist = meta.artist,
-                format = meta.format,
-                durationMs = meta.durationMs,
-                uriString = uri.toString(),
-                sourceType = TrackSourceType.LOCAL_FILE,
-                waveform = meta.waveform,
-                lyrics = LrcParser.parse(savedLyrics, meta.durationMs),
-                rawLrc = savedLyrics,
-            )
+            val loadedTracks = mutableListOf<AudioTrackItem>()
+            for (uri in localUris) {
+                val meta = WaveformExtractor.extractMetadataAndWaveform(app, uri)
+                val id = "local_${uri.toString().hashCode()}"
+                val savedLyrics = storage.loadLyricsForTrack(id).orEmpty()
+                loadedTracks.add(
+                    AudioTrackItem(
+                        id = id,
+                        title = meta.title,
+                        artist = meta.artist,
+                        format = meta.format,
+                        durationMs = meta.durationMs,
+                        uriString = uri.toString(),
+                        sourceType = TrackSourceType.LOCAL_FILE,
+                        waveform = meta.waveform,
+                        lyrics = LrcParser.parse(savedLyrics, meta.durationMs),
+                        rawLrc = savedLyrics,
+                    )
+                )
+            }
+
+            val firstNew = loadedTracks.firstOrNull()
+            if (firstNew == null) {
+                _uiState.update {
+                    it.copy(isImportingAudio = false, statusMessage = "No se pudieron cargar los archivos locales.")
+                }
+                return@launch
+            }
 
             _uiState.update { state ->
-                val withoutDup = state.tracks.filterNot { it.id == track.id }
+                val newIds = loadedTracks.map { it.id }.toSet()
+                val merged = state.tracks.filterNot { it.id in newIds } + loadedTracks
                 state.copy(
-                    tracks = withoutDup + track,
-                    activeTrackId = track.id,
+                    tracks = merged,
+                    activeTrackId = firstNew.id,
                     positionMs = 0L,
-                    durationMs = track.durationMs,
+                    durationMs = firstNew.durationMs,
                     isImportingAudio = false,
                     isPlaying = true,
                     activeTab = AppTab.PLAYER,
                     config = state.config.copy(audioSource = AudioSourceMode.PLAYER),
-                    statusMessage = "Cargado: ${track.title} (${track.format})",
+                    statusMessage = if (loadedTracks.size == 1) {
+                        "Local cargado: ${firstNew.title} (${firstNew.format})"
+                    } else {
+                        "${loadedTracks.size} audios locales cargados"
+                    },
                 )
             }
-            mediaController.prepareAndPlay(uri.toString(), startPositionMs = 0L, autoPlay = true)
+            storage.saveLocalTracks(_uiState.value.tracks)
+            firstNew.uriString?.let { uriStr ->
+                mediaController.prepareAndPlay(uriStr, startPositionMs = 0L, autoPlay = true)
+            }
         }
     }
 
@@ -515,13 +552,66 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
 
     fun requestAiLyricsForActiveTrack() {
         val active = _uiState.value.activeTrack
+        if (_uiState.value.lyricsAiBanner.isGenerating) return
+
+        _uiState.update {
+            it.copy(
+                lyricsAiBanner = LyricsAiBannerState(
+                    showNotice = true,
+                    isGenerating = true,
+                    isError = false,
+                    message = "Generando letra karaoke sincronizada con Gemini...",
+                )
+            )
+        }
+
         viewModelScope.launch {
-            when (val res = lyricsAiRepository.requestLyricsForTrack(active.title, active.artist)) {
-                is LyricsAiResult.RequiresFirebase -> {
+            when (
+                val res = lyricsAiRepository.generateKaraokeLyricsLrc(
+                    title = active.title,
+                    artist = active.artist,
+                    durationMs = active.durationMs,
+                )
+            ) {
+                is LyricsAiResult.Success -> {
+                    val parsed = LrcParser.parse(res.lrcText, active.durationMs)
+                    if (parsed.isEmpty()) {
+                        _uiState.update {
+                            it.copy(
+                                lyricsAiBanner = LyricsAiBannerState(
+                                    showNotice = true,
+                                    isGenerating = false,
+                                    isError = true,
+                                    message = "No se pudieron interpretar las líneas LRC devueltas por Gemini.",
+                                )
+                            )
+                        }
+                    } else {
+                        storage.saveLyricsForTrack(active.id, res.lrcText)
+                        _uiState.update { current ->
+                            val updated = current.tracks.map { item ->
+                                if (item.id == active.id) {
+                                    item.copy(rawLrc = res.lrcText, lyrics = parsed)
+                                } else {
+                                    item
+                                }
+                            }
+                            current.copy(
+                                tracks = updated,
+                                lyricsAiBanner = LyricsAiBannerState(),
+                                statusMessage = "Letra karaoke generada con Gemini (${parsed.size} líneas).",
+                            )
+                        }
+                    }
+                }
+
+                is LyricsAiResult.Error -> {
                     _uiState.update {
                         it.copy(
                             lyricsAiBanner = LyricsAiBannerState(
                                 showNotice = true,
+                                isGenerating = false,
+                                isError = true,
                                 message = res.message,
                             )
                         )
@@ -580,6 +670,7 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
         } else if (!_uiState.value.karaokeVocalMonitor) {
             audioEngine.stopMic()
         }
+        storage.saveLastConfig(updated)
         _uiState.update { it.copy(config = updated) }
     }
 

@@ -111,18 +111,45 @@ object WaveformExtractor {
         var input: InputStream? = null
         return try {
             input = context.contentResolver.openInputStream(uri) ?: return null
-            val header = ByteArray(44)
-            val read = input.read(header)
-            if (read < 44) return null
+            val header = ByteArray(12)
+            if (input.read(header) < 12) return null
             val riff = String(header, 0, 4)
             val wave = String(header, 8, 4)
             if (riff != "RIFF" || wave != "WAVE") return null
 
-            val buffer = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
-            val audioFormat = buffer.getShort(20).toInt() and 0xFFFF
-            val channels = buffer.getShort(22).toInt().coerceAtLeast(1)
-            val bitsPerSample = buffer.getShort(34).toInt().coerceAtLeast(8)
-            if (audioFormat != 1 && audioFormat != 3) return null // PCM or IEEE float
+            var audioFormat = 0
+            var channels = 1
+            var bitsPerSample = 16
+            var foundData = false
+            val chunkHeader = ByteArray(8)
+
+            // Walk RIFF subchunks so WAV files with LIST/JUNK/bext metadata decode cleanly
+            while (input.read(chunkHeader) == 8) {
+                val chunkId = String(chunkHeader, 0, 4)
+                val chunkSize = ByteBuffer.wrap(chunkHeader, 4, 4)
+                    .order(ByteOrder.LITTLE_ENDIAN).int.coerceAtLeast(0)
+                if (chunkId == "fmt ") {
+                    val fmtBytes = ByteArray(minOf(chunkSize, 40).coerceAtLeast(16))
+                    val fmtRead = input.read(fmtBytes)
+                    if (fmtRead < 16) return null
+                    val fmtBuf = ByteBuffer.wrap(fmtBytes, 0, fmtRead).order(ByteOrder.LITTLE_ENDIAN)
+                    audioFormat = fmtBuf.getShort(0).toInt() and 0xFFFF
+                    channels = fmtBuf.getShort(2).toInt().coerceAtLeast(1)
+                    bitsPerSample = fmtBuf.getShort(14).toInt().coerceAtLeast(8)
+                    val remaining = chunkSize - fmtRead
+                    if (remaining > 0) input.skip(remaining.toLong())
+                } else if (chunkId == "data") {
+                    foundData = true
+                    break
+                } else {
+                    if (chunkSize > 0) {
+                        val pad = if (chunkSize % 2 == 1) 1L else 0L
+                        input.skip(chunkSize.toLong() + pad)
+                    }
+                }
+            }
+
+            if (!foundData || (audioFormat != 1 && audioFormat != 3)) return null // PCM or IEEE float
 
             val bytesPerSample = (bitsPerSample / 8).coerceAtLeast(1)
             val maxBytesToRead = 4 * 1024 * 1024 // Cap at 4 MB sampling window for speed

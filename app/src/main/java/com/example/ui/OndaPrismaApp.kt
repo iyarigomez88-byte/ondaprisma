@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -70,6 +71,7 @@ import com.example.R
 import kotlinx.coroutines.delay
 import com.example.model.AppTab
 import com.example.model.BuiltInPalettes
+import com.example.ui.components.AnimatedRainbowText
 import com.example.ui.components.LyricsEditorSheet
 import com.example.ui.components.StudioControlSheet
 import com.example.ui.screens.KaraokeScreen
@@ -92,7 +94,7 @@ fun OndaPrismaApp(
     var showBrandSplash by remember { mutableStateOf(true) }
 
     LaunchedEffect(Unit) {
-        delay(1800L)
+        delay(2200L)
         showBrandSplash = false
     }
 
@@ -113,19 +115,21 @@ fun OndaPrismaApp(
         }
     }
 
-    // Zero-permission SAF audio picker for MP3, WAV, M4A, OGG, FLAC
+    // Zero-permission SAF multi-file local audio picker for MP3, WAV, M4A, OGG, FLAC
     val audioPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            try {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
-            } catch (_: Exception) {
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            uris.forEach { uri ->
+                try {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                } catch (_: Exception) {
+                }
             }
-            viewModel.importAudioUri(uri)
+            viewModel.importAudioUris(uris)
         }
     }
 
@@ -172,33 +176,54 @@ fun OndaPrismaApp(
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 bottomBar = {
                     if (!useRail && !state.isFullscreen) {
-                        NavigationBar(
-                            containerColor = Color(0xEE090B14),
-                            contentColor = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.navigationBarsPadding(),
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xEE090B14))
+                                .navigationBarsPadding(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            AppTab.entries.forEach { tab ->
-                                val selected = state.activeTab == tab
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = { viewModel.selectTab(tab) },
-                                    icon = {
-                                        Icon(
-                                            imageVector = tabIcon(tab, selected),
-                                            contentDescription = tab.label,
-                                        )
-                                    },
-                                    label = { Text(tab.label) },
-                                    colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = Color.Black,
-                                        selectedTextColor = palette.primaryAccent,
-                                        indicatorColor = palette.primaryAccent,
-                                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    ),
-                                    modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}"),
-                                )
+                            NavigationBar(
+                                containerColor = Color.Transparent,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
+                                windowInsets = WindowInsets(0, 0, 0, 0),
+                            ) {
+                                AppTab.entries.forEach { tab ->
+                                    val selected = state.activeTab == tab
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = { viewModel.selectTab(tab) },
+                                        icon = {
+                                            Icon(
+                                                imageVector = tabIcon(tab, selected),
+                                                contentDescription = tab.label,
+                                            )
+                                        },
+                                        label = { Text(tab.label) },
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = Color.Black,
+                                            selectedTextColor = palette.primaryAccent,
+                                            indicatorColor = palette.primaryAccent,
+                                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        ),
+                                        modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}"),
+                                    )
+                                }
                             }
+                            AnimatedRainbowText(
+                                text = stringResource(R.string.brand_header_subtitle),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    letterSpacing = 0.5.sp,
+                                ),
+                                colors = palette.colors,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .padding(bottom = 6.dp)
+                                    .testTag("footer_brand_credit"),
+                            )
                         }
                     }
                 },
@@ -238,7 +263,7 @@ fun OndaPrismaApp(
                                 palette = palette,
                                 onTogglePlayPause = viewModel::togglePlayPause,
                                 onOpenAudioPicker = {
-                                    audioPickerLauncher.launch(arrayOf("audio/mpeg", "audio/wav", "audio/x-wav", "audio/*"))
+                                    audioPickerLauncher.launch(arrayOf("audio/mpeg", "audio/wav", "audio/x-wav", "audio/wave", "audio/*"))
                                 },
                                 onSelectSource = viewModel::setAudioSource,
                                 onSelectShape = viewModel::setWaveShape,
@@ -255,7 +280,7 @@ fun OndaPrismaApp(
                                 state = state,
                                 palette = palette,
                                 onImportAudio = {
-                                    audioPickerLauncher.launch(arrayOf("audio/mpeg", "audio/wav", "audio/x-wav", "audio/*"))
+                                    audioPickerLauncher.launch(arrayOf("audio/mpeg", "audio/wav", "audio/x-wav", "audio/wave", "audio/*"))
                                 },
                                 onPlayTrack = viewModel::playTrack,
                                 onRemoveTrack = viewModel::removeTrack,
@@ -335,7 +360,15 @@ fun OndaPrismaApp(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(palette.backgroundBase)
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(
+                                    palette.primaryAccent.copy(alpha = 0.22f),
+                                    palette.backgroundGlow.copy(alpha = 0.65f),
+                                    palette.backgroundBase,
+                                )
+                            )
+                        )
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -356,20 +389,21 @@ fun OndaPrismaApp(
                                 .background(Brush.horizontalGradient(palette.colors)),
                         )
                         Spacer(modifier = Modifier.height(18.dp))
-                        Text(
-                            text = stringResource(R.string.brand_header_title),
+                        AnimatedRainbowText(
+                            text = stringResource(R.string.splash_brand_title),
                             style = MaterialTheme.typography.displaySmall.copy(
                                 fontWeight = FontWeight.Bold,
-                                brush = Brush.horizontalGradient(palette.colors),
                             ),
+                            colors = palette.colors,
+                            cycleDurationMs = 2800,
                             textAlign = TextAlign.Center,
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = stringResource(R.string.brand_header_subtitle),
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                fontSize = 12.sp,
-                                letterSpacing = 0.6.sp,
+                            text = stringResource(R.string.splash_brand_subtitle),
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                letterSpacing = 1.4.sp,
+                                fontWeight = FontWeight.Medium,
                             ),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,

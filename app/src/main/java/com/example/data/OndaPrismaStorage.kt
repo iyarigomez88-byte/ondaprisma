@@ -2,13 +2,16 @@ package com.example.data
 
 import android.content.Context
 import com.example.model.AudioSourceMode
+import com.example.model.AudioTrackItem
 import com.example.model.BackgroundStyle
 import com.example.model.BuiltInPalettes
 import com.example.model.SavedPreset
+import com.example.model.TrackSourceType
 import com.example.model.VisualizerConfig
 import com.example.model.VuColorMode
 import com.example.model.VuLayout
 import com.example.model.WaveShape
+import com.example.audio.LrcParser
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -47,6 +50,85 @@ class OndaPrismaStorage(context: Context) {
             if (list.isEmpty()) defaultPresets() else list
         } catch (_: Exception) {
             defaultPresets()
+        }
+    }
+
+    fun saveLastConfig(config: VisualizerConfig) {
+        prefs.edit().putString(KEY_LAST_CONFIG, configToJson(config).toString()).apply()
+    }
+
+    fun loadLastConfig(): VisualizerConfig {
+        val raw = prefs.getString(KEY_LAST_CONFIG, null)
+            ?: return VisualizerConfig(audioSource = AudioSourceMode.PLAYER)
+        return try {
+            jsonToConfig(JSONObject(raw))
+        } catch (_: Exception) {
+            VisualizerConfig(audioSource = AudioSourceMode.PLAYER)
+        }
+    }
+
+    fun saveLocalTracks(tracks: List<AudioTrackItem>) {
+        val array = JSONArray()
+        tracks.filter { it.sourceType == TrackSourceType.LOCAL_FILE && !it.uriString.isNullOrBlank() }
+            .forEach { track ->
+                val wf = JSONArray()
+                track.waveform.forEach { wf.put(it.toDouble()) }
+                val obj = JSONObject().apply {
+                    put("id", track.id)
+                    put("title", track.title)
+                    put("artist", track.artist)
+                    put("format", track.format)
+                    put("durationMs", track.durationMs)
+                    put("uriString", track.uriString)
+                    put("rawLrc", track.rawLrc)
+                    put("waveform", wf)
+                }
+                array.put(obj)
+            }
+        prefs.edit().putString(KEY_LOCAL_TRACKS, array.toString()).apply()
+    }
+
+    fun loadLocalTracks(): List<AudioTrackItem> {
+        val raw = prefs.getString(KEY_LOCAL_TRACKS, null) ?: return emptyList()
+        return try {
+            val array = JSONArray(raw)
+            val list = mutableListOf<AudioTrackItem>()
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                val uri = obj.optString("uriString").takeIf { it.isNotBlank() } ?: continue
+                // Only load strictly local URIs (content:// or file://)
+                val lower = uri.lowercase()
+                if (!lower.startsWith("content://") && !lower.startsWith("file://")) continue
+
+                val id = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+                val durationMs = obj.optLong("durationMs", 1_000L).coerceAtLeast(1_000L)
+                val rawLrc = loadLyricsForTrack(id) ?: obj.optString("rawLrc", "")
+                val wfArray = obj.optJSONArray("waveform")
+                val waveform = if (wfArray != null) {
+                    List(wfArray.length()) { idx ->
+                        wfArray.optDouble(idx, 0.35).toFloat().coerceIn(0.08f, 1f)
+                    }
+                } else {
+                    emptyList()
+                }
+                list.add(
+                    AudioTrackItem(
+                        id = id,
+                        title = obj.optString("title", "Audio local"),
+                        artist = obj.optString("artist", "Archivo local"),
+                        format = obj.optString("format", "AUDIO"),
+                        durationMs = durationMs,
+                        uriString = uri,
+                        sourceType = TrackSourceType.LOCAL_FILE,
+                        waveform = waveform,
+                        lyrics = LrcParser.parse(rawLrc, durationMs),
+                        rawLrc = rawLrc,
+                    )
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 
@@ -159,6 +241,8 @@ class OndaPrismaStorage(context: Context) {
     companion object {
         private const val PREFS_NAME = "ondaprisma_studio_prefs"
         private const val KEY_PRESETS = "saved_presets_json"
+        private const val KEY_LAST_CONFIG = "last_visualizer_config_json"
+        private const val KEY_LOCAL_TRACKS = "local_tracks_json"
         private const val KEY_LYRICS_PREFIX = "track_lyrics_"
     }
 }

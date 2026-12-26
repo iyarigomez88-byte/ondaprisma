@@ -7,6 +7,8 @@ import android.media.PlaybackParams
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 
 class MediaPlayerController(
     private val context: Context,
@@ -18,6 +20,7 @@ class MediaPlayerController(
     private var prepared = false
     private var volume = 0.85f
     private var playbackSpeed = 1.0f
+    private val prepareGeneration = AtomicInteger(0)
 
     val isPlaying: Boolean
         get() = try {
@@ -41,9 +44,22 @@ class MediaPlayerController(
         }
 
     fun prepareAndPlay(uriString: String, startPositionMs: Long = 0L, autoPlay: Boolean = true): Boolean {
+        val uri = try {
+            Uri.parse(uriString)
+        } catch (_: Exception) {
+            onError("La ruta del archivo local no es válida.")
+            return false
+        }
+
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme != "content" && scheme != "file") {
+            onError("Solo se permite reproducción de archivos de audio locales del dispositivo.")
+            return false
+        }
+
+        val gen = prepareGeneration.incrementAndGet()
         return try {
-            release()
-            val uri = Uri.parse(uriString)
+            releasePlayerOnly()
             val mp = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -54,6 +70,13 @@ class MediaPlayerController(
                 setDataSource(context, uri)
                 setVolume(volume, volume)
                 setOnPreparedListener { ready ->
+                    if (gen != prepareGeneration.get()) {
+                        try {
+                            ready.release()
+                        } catch (_: Exception) {
+                        }
+                        return@setOnPreparedListener
+                    }
                     prepared = true
                     if (startPositionMs > 0L && ready.duration > 0) {
                         ready.seekTo(startPositionMs.toInt().coerceIn(0, ready.duration))
@@ -64,12 +87,16 @@ class MediaPlayerController(
                     }
                 }
                 setOnCompletionListener {
-                    this@MediaPlayerController.onCompletion()
+                    if (gen == prepareGeneration.get()) {
+                        this@MediaPlayerController.onCompletion()
+                    }
                 }
                 setOnErrorListener { _, what, extra ->
-                    Log.e(TAG, "MediaPlayer error what=$what extra=$extra")
-                    prepared = false
-                    this@MediaPlayerController.onError("No se pudo reproducir el archivo de audio ($what).")
+                    if (gen == prepareGeneration.get()) {
+                        Log.e(TAG, "MediaPlayer error what=$what extra=$extra")
+                        prepared = false
+                        this@MediaPlayerController.onError("No se pudo reproducir el archivo local (código $what).")
+                    }
                     true
                 }
                 prepareAsync()
@@ -77,10 +104,20 @@ class MediaPlayerController(
             player = mp
             currentUri = uriString
             true
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Permission lost for local audio uri", e)
+            onError("El permiso del archivo local expiró. Vuelve a cargarlo desde el dispositivo.")
+            releasePlayerOnly()
+            false
+        } catch (e: IOException) {
+            Log.e(TAG, "IO error opening local audio uri", e)
+            onError("No se encontró el archivo local o el formato no es compatible.")
+            releasePlayerOnly()
+            false
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to open audio uri", e)
-            onError("Error al abrir el archivo de audio: ${e.localizedMessage ?: "formato no compatible"}")
-            release()
+            Log.e(TAG, "Failed to open local audio uri", e)
+            onError("Error al abrir el audio local: ${e.localizedMessage ?: "formato no compatible"}")
+            releasePlayerOnly()
             false
         }
     }
@@ -111,8 +148,11 @@ class MediaPlayerController(
     fun seekTo(positionMs: Long) {
         try {
             if (prepared) {
-                val safe = positionMs.toInt().coerceIn(0, (player?.duration ?: 0).coerceAtLeast(0))
-                player?.seekTo(safe)
+                val safeDuration = (player?.duration ?: 0).coerceAtLeast(0)
+                if (safeDuration > 0) {
+                    val safe = positionMs.toInt().coerceIn(0, safeDuration)
+                    player?.seekTo(safe)
+                }
             }
         } catch (e: IllegalStateException) {
             Log.e(TAG, "seekTo() failed", e)
@@ -147,12 +187,12 @@ class MediaPlayerController(
                     mp.pause()
                 }
             } catch (_: Exception) {
-                // Some codecs reject custom playback speeds; keep default 1.0x
+                // Keep default speed on codecs that reject speed adjustments
             }
         }
     }
 
-    fun release() {
+    private fun releasePlayerOnly() {
         prepared = false
         currentUri = null
         try {
@@ -167,6 +207,11 @@ class MediaPlayerController(
         } catch (_: Exception) {
         }
         player = null
+    }
+
+    fun release() {
+        prepareGeneration.incrementAndGet()
+        releasePlayerOnly()
     }
 
     companion object {

@@ -30,6 +30,7 @@ import kotlin.math.sin
 private class WaveTrailBuffer(private val maxHistory: Int = 10) {
     val history = ArrayDeque<FloatArray>(maxHistory)
     var angleRad: Float = 0f
+    var colorPhase: Float = 0f
 
     fun push(samples: FloatArray) {
         if (history.size >= maxHistory) history.removeFirst()
@@ -47,11 +48,17 @@ fun RainbowWaveCanvas(
     forceRotationPhase: Float? = null,
 ) {
     val trailBuffer = remember { WaveTrailBuffer(maxHistory = 10) }
+    val isActiveSignal = audioFrame.amplitudeRms > 0.005f
 
     LaunchedEffect(audioFrame.timestampMs) {
-        trailBuffer.push(audioFrame.samples)
-        if (forceRotationPhase == null) {
-            trailBuffer.angleRad += config.rotationSpeed * 0.025f
+        if (isActiveSignal) {
+            trailBuffer.push(audioFrame.samples)
+            if (forceRotationPhase == null) {
+                trailBuffer.angleRad += config.rotationSpeed * 0.025f
+            }
+            trailBuffer.colorPhase = (trailBuffer.colorPhase + 0.008f) % 1f
+        } else if (trailBuffer.history.isNotEmpty()) {
+            trailBuffer.history.clear()
         }
     }
 
@@ -62,19 +69,19 @@ fun RainbowWaveCanvas(
         val cx = w * 0.5f
         val cy = h * 0.5f
         val minDim = min(w, h)
-        val beatScale = if (config.beatPulse) 1f + audioFrame.beatEnergy * 0.085f else 1f
+        val beatScale = if (config.beatPulse && isActiveSignal) 1f + audioFrame.beatEnergy * 0.085f else 1f
         val rot = forceRotationPhase ?: trailBuffer.angleRad
 
         drawStageBackground(
             style = config.backgroundStyle,
             palette = palette,
-            beatEnergy = audioFrame.beatEnergy,
+            beatEnergy = if (isActiveSignal) audioFrame.beatEnergy else 0f,
             cx = cx,
             cy = cy,
             minDim = minDim,
         )
 
-        val maxTrails = if (trailBuffer.history.size > 1) {
+        val maxTrails = if (isActiveSignal && trailBuffer.history.size > 1) {
             (config.trailLength * 9f).toInt().coerceIn(0, trailBuffer.history.size - 1)
         } else {
             0
@@ -105,11 +112,11 @@ fun RainbowWaveCanvas(
                 mirror = config.mirrorWave,
                 glow = false,
                 glowStrength = 0f,
-                phaseShift = (audioFrame.timestampMs % 100_000L) * 0.0005f,
+                phaseShift = trailBuffer.colorPhase,
             )
         }
 
-        // Draw active wave with glow halo + crisp core
+        // Draw active wave with glow halo + crisp core (stays completely static when silent)
         drawWaveGeometry(
             shape = config.shape,
             samples = audioFrame.samples,
@@ -125,7 +132,7 @@ fun RainbowWaveCanvas(
             mirror = config.mirrorWave,
             glow = config.glowIntensity > 0.08f,
             glowStrength = config.glowIntensity,
-            phaseShift = (audioFrame.timestampMs % 100_000L) * 0.0007f,
+            phaseShift = trailBuffer.colorPhase,
         )
 
         if (ambientDimAlpha > 0f) {

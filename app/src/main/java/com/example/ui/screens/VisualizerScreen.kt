@@ -56,6 +56,7 @@ import com.example.R
 import com.example.model.AudioSourceMode
 import com.example.model.VisualizerPalette
 import com.example.model.WaveShape
+import com.example.ui.components.AnimatedRainbowText
 import com.example.ui.components.RainbowWaveCanvas
 import com.example.ui.components.VuMeterOverlay
 import com.example.viewmodel.StudioUiState
@@ -365,21 +366,14 @@ private fun StageHeaderHud(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(
+                AnimatedRainbowText(
                     text = stringResource(R.string.brand_header_title),
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = palette.primaryAccent,
+                    colors = palette.colors,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = stringResource(R.string.brand_header_subtitle),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(modifier = Modifier.height(5.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,

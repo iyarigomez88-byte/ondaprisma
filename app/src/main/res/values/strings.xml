@@ -1,7 +1,9 @@
 <resources>
     <string name="app_name">OndaPrisma</string>
+    <string name="splash_brand_title">Iyari Gómez</string>
+    <string name="splash_brand_subtitle">Gemini Google</string>
     <string name="brand_header_title">Iyari Gómez Lab</string>
-    <string name="brand_header_subtitle">desarrollado por Iyari Gomez</string>
+    <string name="brand_header_subtitle">desarrollado por Iyari Gómez</string>
     <string name="studio_tagline">Onda arcoíris, MP3/WAV y Karaoke</string>
     <string name="tab_stage">Escenario</string>
     <string name="tab_player">Reproductor</string>

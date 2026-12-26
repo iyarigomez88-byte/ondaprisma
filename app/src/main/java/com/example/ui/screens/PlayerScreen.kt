@@ -104,12 +104,12 @@ fun PlayerScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Reproductor MP3 / WAV",
+                        text = "Reproductor local MP3 / WAV",
                         style = MaterialTheme.typography.headlineSmall,
                         color = MaterialTheme.colorScheme.onBackground,
                     )
                     Text(
-                        text = "Forma de onda real y mezcla con Karaoke",
+                        text = "100% local en tu dispositivo • Onda real y Karaoke",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
