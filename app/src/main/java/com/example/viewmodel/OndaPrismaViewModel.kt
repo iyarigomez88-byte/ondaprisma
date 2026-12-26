@@ -1,0 +1,632 @@
+package com.example.viewmodel
+
+import android.app.Application
+import android.net.Uri
+import androidx.compose.runtime.Immutable
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.audio.AudioAnalyzerEngine
+import com.example.audio.LrcParser
+import com.example.audio.MediaPlayerController
+import com.example.audio.WaveformExtractor
+import com.example.data.LyricsAiRepository
+import com.example.data.LyricsAiResult
+import com.example.data.OndaPrismaStorage
+import com.example.data.UnprovisionedLyricsAiRepository
+import com.example.model.AppTab
+import com.example.model.AudioFrame
+import com.example.model.AudioSourceMode
+import com.example.model.AudioTrackItem
+import com.example.model.BackgroundStyle
+import com.example.model.BuiltInPalettes
+import com.example.model.LoopMode
+import com.example.model.LyricLine
+import com.example.model.LyricsAiBannerState
+import com.example.model.SavedPreset
+import com.example.model.TrackSourceType
+import com.example.model.VisualizerConfig
+import com.example.model.VuColorMode
+import com.example.model.VuLayout
+import com.example.model.WaveShape
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.util.UUID
+
+@Immutable
+data class StudioUiState(
+    val activeTab: AppTab = AppTab.STAGE,
+    val config: VisualizerConfig = VisualizerConfig(audioSource = AudioSourceMode.PLAYER),
+    val presets: List<SavedPreset> = emptyList(),
+    val tracks: List<AudioTrackItem> = emptyList(),
+    val activeTrackId: String = LrcParser.DEMO_TRACK_ID,
+    val isPlaying: Boolean = false,
+    val isFrozen: Boolean = false,
+    val isFullscreen: Boolean = false,
+    val showStudioSheet: Boolean = false,
+    val showLyricsEditor: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 60_000L,
+    val volume: Float = 0.85f,
+    val playbackSpeed: Float = 1.0f,
+    val loopMode: LoopMode = LoopMode.ALL,
+    val shuffleEnabled: Boolean = false,
+    val karaokeVocalMonitor: Boolean = false,
+    val karaokeFontScale: Float = 1.0f,
+    val lyricOffsetMs: Long = 0L,
+    val isImportingAudio: Boolean = false,
+    val statusMessage: String? = null,
+    val micPermissionGranted: Boolean = false,
+    val lyricsAiBanner: LyricsAiBannerState = LyricsAiBannerState(),
+    val audioFrame: AudioFrame = AudioFrame.empty(),
+    val micVocalPitchHz: Float = 0f,
+    val micVocalNote: String = "--",
+    val micVocalLevel: Float = 0f,
+) {
+    val activeTrack: AudioTrackItem
+        get() = tracks.firstOrNull { it.id == activeTrackId } ?: tracks.firstOrNull() ?: LrcParser.createDemoTrack()
+
+    val effectiveLyricPositionMs: Long
+        get() = (positionMs + lyricOffsetMs).coerceAtLeast(0L)
+
+    val activeLyricIndex: Int
+        get() = LrcParser.findActiveIndex(activeTrack.lyrics, effectiveLyricPositionMs)
+
+    val activeLyricLine: String
+        get() {
+            val idx = activeLyricIndex
+            return if (idx in activeTrack.lyrics.indices) activeTrack.lyrics[idx].text else ""
+        }
+
+    val activeLyricProgress: Float
+        get() = LrcParser.lineProgress(
+            lines = activeTrack.lyrics,
+            index = activeLyricIndex,
+            positionMs = effectiveLyricPositionMs,
+            totalDurationMs = durationMs,
+        )
+
+    val progressFraction: Float
+        get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+class OndaPrismaViewModel(application: Application) : AndroidViewModel(application) {
+    private val storage = OndaPrismaStorage(application)
+    private val lyricsAiRepository: LyricsAiRepository = UnprovisionedLyricsAiRepository()
+    private val audioEngine = AudioAnalyzerEngine()
+
+    private val mediaController = MediaPlayerController(
+        context = application,
+        onCompletion = { handleTrackCompleted() },
+        onError = { msg ->
+            _uiState.update { it.copy(isPlaying = false, statusMessage = msg) }
+        },
+    )
+
+    private val _uiState = MutableStateFlow(
+        StudioUiState(
+            presets = storage.loadPresets(),
+            tracks = listOf(loadDemoTrackWithSavedLyrics()),
+            durationMs = 60_000L,
+        )
+    )
+    val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
+
+    init {
+        startRenderLoop()
+    }
+
+    private fun loadDemoTrackWithSavedLyrics(): AudioTrackItem {
+        val demo = LrcParser.createDemoTrack()
+        val saved = storage.loadLyricsForTrack(demo.id)
+        return if (saved != null) {
+            demo.copy(rawLrc = saved, lyrics = LrcParser.parse(saved, demo.durationMs))
+        } else {
+            demo
+        }
+    }
+
+    private fun startRenderLoop() {
+        viewModelScope.launch {
+            var lastTimeMs = System.currentTimeMillis()
+            while (isActive) {
+                val now = System.currentTimeMillis()
+                val dtMs = (now - lastTimeMs).coerceIn(16L, 80L)
+                lastTimeMs = now
+                val dtSec = dtMs / 1000f
+
+                val state = _uiState.value
+                var newPosMs = state.positionMs
+                var newDurationMs = state.durationMs
+                var stillPlaying = state.isPlaying
+
+                if (state.activeTrack.sourceType == TrackSourceType.LOCAL_FILE) {
+                    val uri = state.activeTrack.uriString
+                    if (uri != null && mediaController.hasLoaded(uri)) {
+                        newPosMs = mediaController.currentPositionMs
+                        val realDur = mediaController.durationMs
+                        if (realDur > 0L) newDurationMs = realDur
+                        stillPlaying = mediaController.isPlaying
+                    }
+                } else if (state.isPlaying) {
+                    newPosMs = (state.positionMs + (dtMs * state.playbackSpeed).toLong())
+                    if (newPosMs >= state.durationMs) {
+                        handleTrackCompleted()
+                        newPosMs = 0L
+                    }
+                }
+
+                // Manage audible tone synthesizer state
+                syncToneOutput(state, newPosMs, newDurationMs)
+
+                val progress = if (newDurationMs > 0L) {
+                    (newPosMs.toFloat() / newDurationMs.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+
+                val frame = if (!state.isFrozen) {
+                    audioEngine.nextFrame(
+                        config = state.config,
+                        dtSeconds = dtSec,
+                        timestampMs = now,
+                        playerPlaying = stillPlaying,
+                        playerProgress = progress,
+                        playerWaveform = state.activeTrack.waveform,
+                        playerVolume = state.volume,
+                        isDemoTrack = state.activeTrack.sourceType == TrackSourceType.DEMO_SYNTH,
+                    )
+                } else {
+                    state.audioFrame
+                }
+
+                val vocalLevel = if (state.karaokeVocalMonitor && audioEngine.isMicActive) {
+                    audioEngine.currentMicRms
+                } else {
+                    0f
+                }
+                val vocalPitch = if (state.karaokeVocalMonitor && audioEngine.isMicActive) {
+                    audioEngine.currentMicPitchHz
+                } else {
+                    0f
+                }
+
+                _uiState.update {
+                    it.copy(
+                        positionMs = newPosMs,
+                        durationMs = newDurationMs,
+                        audioFrame = frame,
+                        micVocalLevel = vocalLevel,
+                        micVocalPitchHz = vocalPitch,
+                        micVocalNote = AudioAnalyzerEngine.hzToNoteName(vocalPitch),
+                    )
+                }
+
+                delay(33L)
+            }
+        }
+    }
+
+    private fun syncToneOutput(state: StudioUiState, posMs: Long, durMs: Long) {
+        val progress = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
+        when {
+            state.config.audioSource == AudioSourceMode.PLAYER &&
+                state.activeTrack.sourceType == TrackSourceType.DEMO_SYNTH &&
+                state.isPlaying -> {
+                audioEngine.updateToneOutput(
+                    mode = AudioAnalyzerEngine.SynthToneMode.DEMO_CHORD,
+                    freqHz = audioEngine.demoChordFreqAt(progress),
+                    amplitude = state.volume * 0.65f,
+                )
+            }
+            state.config.audibleTone && state.config.audioSource == AudioSourceMode.SINE -> {
+                audioEngine.updateToneOutput(
+                    mode = AudioAnalyzerEngine.SynthToneMode.SINE,
+                    freqHz = state.config.sineFrequencyHz,
+                    amplitude = state.config.sineAmplitude,
+                )
+            }
+            state.config.audibleTone && state.config.audioSource == AudioSourceMode.HARMONY -> {
+                audioEngine.updateToneOutput(
+                    mode = AudioAnalyzerEngine.SynthToneMode.HARMONY,
+                    freqHz = state.config.sineFrequencyHz,
+                    amplitude = state.config.sineAmplitude,
+                )
+            }
+            state.config.audibleTone && state.config.audioSource == AudioSourceMode.SWEEP -> {
+                audioEngine.updateToneOutput(
+                    mode = AudioAnalyzerEngine.SynthToneMode.SINE,
+                    freqHz = state.audioFrame.pitchHz.coerceAtLeast(80f),
+                    amplitude = state.config.sineAmplitude * 0.7f,
+                )
+            }
+            else -> {
+                audioEngine.updateToneOutput(AudioAnalyzerEngine.SynthToneMode.OFF, 260f, 0f)
+            }
+        }
+    }
+
+    // Navigation & overlays
+    fun selectTab(tab: AppTab) {
+        _uiState.update { it.copy(activeTab = tab, isFullscreen = false) }
+    }
+
+    fun toggleFullscreen() {
+        _uiState.update { it.copy(isFullscreen = !it.isFullscreen) }
+    }
+
+    fun setStudioSheetVisible(visible: Boolean) {
+        _uiState.update { it.copy(showStudioSheet = visible) }
+    }
+
+    fun setLyricsEditorVisible(visible: Boolean) {
+        _uiState.update { it.copy(showLyricsEditor = visible) }
+    }
+
+    fun toggleFreeze() {
+        _uiState.update { it.copy(isFrozen = !it.isFrozen) }
+    }
+
+    fun clearStatusMessage() {
+        _uiState.update { it.copy(statusMessage = null) }
+    }
+
+    fun dismissLyricsAiNotice() {
+        _uiState.update { it.copy(lyricsAiBanner = LyricsAiBannerState()) }
+    }
+
+    // Audio playback controls
+    fun togglePlayPause() {
+        val state = _uiState.value
+        val track = state.activeTrack
+        if (state.config.audioSource != AudioSourceMode.PLAYER) {
+            _uiState.update { it.copy(config = it.config.copy(audioSource = AudioSourceMode.PLAYER)) }
+        }
+        if (track.sourceType == TrackSourceType.LOCAL_FILE && track.uriString != null) {
+            if (!mediaController.hasLoaded(track.uriString)) {
+                mediaController.prepareAndPlay(track.uriString, state.positionMs, autoPlay = true)
+                _uiState.update { it.copy(isPlaying = true, isFrozen = false) }
+            } else if (state.isPlaying) {
+                mediaController.pause()
+                _uiState.update { it.copy(isPlaying = false) }
+            } else {
+                mediaController.play()
+                _uiState.update { it.copy(isPlaying = true, isFrozen = false) }
+            }
+        } else {
+            _uiState.update { it.copy(isPlaying = !it.isPlaying, isFrozen = false) }
+        }
+    }
+
+    fun playTrack(trackId: String) {
+        val target = _uiState.value.tracks.firstOrNull { it.id == trackId } ?: return
+        _uiState.update {
+            it.copy(
+                activeTrackId = target.id,
+                positionMs = 0L,
+                durationMs = target.durationMs,
+                isPlaying = true,
+                isFrozen = false,
+                lyricOffsetMs = 0L,
+                config = it.config.copy(audioSource = AudioSourceMode.PLAYER),
+                lyricsAiBanner = LyricsAiBannerState(),
+            )
+        }
+        if (target.sourceType == TrackSourceType.LOCAL_FILE && target.uriString != null) {
+            mediaController.prepareAndPlay(target.uriString, startPositionMs = 0L, autoPlay = true)
+        } else {
+            mediaController.pause()
+        }
+    }
+
+    fun skipNext() {
+        val state = _uiState.value
+        if (state.tracks.isEmpty()) return
+        val currentIdx = state.tracks.indexOfFirst { it.id == state.activeTrackId }.coerceAtLeast(0)
+        val nextIdx = if (state.shuffleEnabled && state.tracks.size > 1) {
+            (currentIdx + 1 + ((System.currentTimeMillis() % (state.tracks.size - 1)).toInt())) % state.tracks.size
+        } else {
+            (currentIdx + 1) % state.tracks.size
+        }
+        playTrack(state.tracks[nextIdx].id)
+    }
+
+    fun skipPrevious() {
+        val state = _uiState.value
+        if (state.positionMs > 4_000L) {
+            seekTo(0L)
+            return
+        }
+        if (state.tracks.isEmpty()) return
+        val currentIdx = state.tracks.indexOfFirst { it.id == state.activeTrackId }.coerceAtLeast(0)
+        val prevIdx = if (currentIdx - 1 < 0) state.tracks.lastIndex else currentIdx - 1
+        playTrack(state.tracks[prevIdx].id)
+    }
+
+    private fun handleTrackCompleted() {
+        val state = _uiState.value
+        when (state.loopMode) {
+            LoopMode.ONE -> {
+                seekTo(0L)
+                if (state.activeTrack.sourceType == TrackSourceType.LOCAL_FILE) {
+                    mediaController.play()
+                }
+                _uiState.update { it.copy(isPlaying = true) }
+            }
+            LoopMode.ALL -> {
+                if (state.tracks.size == 1) {
+                    seekTo(0L)
+                    if (state.activeTrack.sourceType == TrackSourceType.LOCAL_FILE) {
+                        mediaController.play()
+                    }
+                    _uiState.update { it.copy(isPlaying = true) }
+                } else {
+                    skipNext()
+                }
+            }
+            LoopMode.OFF -> {
+                val idx = state.tracks.indexOfFirst { it.id == state.activeTrackId }
+                if (idx in 0 until state.tracks.lastIndex) {
+                    skipNext()
+                } else {
+                    _uiState.update { it.copy(isPlaying = false, positionMs = 0L) }
+                }
+            }
+        }
+    }
+
+    fun seekTo(positionMs: Long) {
+        val safe = positionMs.coerceIn(0L, _uiState.value.durationMs.coerceAtLeast(1_000L))
+        if (_uiState.value.activeTrack.sourceType == TrackSourceType.LOCAL_FILE) {
+            mediaController.seekTo(safe)
+        }
+        _uiState.update { it.copy(positionMs = safe) }
+    }
+
+    fun setVolume(volume: Float) {
+        val v = volume.coerceIn(0f, 1f)
+        mediaController.setVolume(v)
+        _uiState.update { it.copy(volume = v) }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val s = speed.coerceIn(0.75f, 1.5f)
+        mediaController.setSpeed(s)
+        _uiState.update { it.copy(playbackSpeed = s) }
+    }
+
+    fun cycleLoopMode() {
+        val next = when (_uiState.value.loopMode) {
+            LoopMode.OFF -> LoopMode.ALL
+            LoopMode.ALL -> LoopMode.ONE
+            LoopMode.ONE -> LoopMode.OFF
+        }
+        _uiState.update { it.copy(loopMode = next) }
+    }
+
+    fun toggleShuffle() {
+        _uiState.update { it.copy(shuffleEnabled = !it.shuffleEnabled) }
+    }
+
+    fun removeTrack(trackId: String) {
+        if (trackId == LrcParser.DEMO_TRACK_ID) return
+        val current = _uiState.value
+        val remaining = current.tracks.filterNot { it.id == trackId }
+        if (current.activeTrackId == trackId && remaining.isNotEmpty()) {
+            mediaController.release()
+            _uiState.update {
+                it.copy(
+                    tracks = remaining,
+                    activeTrackId = remaining.first().id,
+                    positionMs = 0L,
+                    durationMs = remaining.first().durationMs,
+                    isPlaying = false,
+                )
+            }
+        } else {
+            _uiState.update { it.copy(tracks = remaining) }
+        }
+    }
+
+    fun importAudioUri(uri: Uri) {
+        val app = getApplication<Application>()
+        _uiState.update { it.copy(isImportingAudio = true, statusMessage = null) }
+        viewModelScope.launch {
+            val meta = WaveformExtractor.extractMetadataAndWaveform(app, uri)
+            val id = "local_${uri.toString().hashCode()}"
+            val savedLyrics = storage.loadLyricsForTrack(id).orEmpty()
+            val track = AudioTrackItem(
+                id = id,
+                title = meta.title,
+                artist = meta.artist,
+                format = meta.format,
+                durationMs = meta.durationMs,
+                uriString = uri.toString(),
+                sourceType = TrackSourceType.LOCAL_FILE,
+                waveform = meta.waveform,
+                lyrics = LrcParser.parse(savedLyrics, meta.durationMs),
+                rawLrc = savedLyrics,
+            )
+
+            _uiState.update { state ->
+                val withoutDup = state.tracks.filterNot { it.id == track.id }
+                state.copy(
+                    tracks = withoutDup + track,
+                    activeTrackId = track.id,
+                    positionMs = 0L,
+                    durationMs = track.durationMs,
+                    isImportingAudio = false,
+                    isPlaying = true,
+                    activeTab = AppTab.PLAYER,
+                    config = state.config.copy(audioSource = AudioSourceMode.PLAYER),
+                    statusMessage = "Cargado: ${track.title} (${track.format})",
+                )
+            }
+            mediaController.prepareAndPlay(uri.toString(), startPositionMs = 0L, autoPlay = true)
+        }
+    }
+
+    // Lyrics & Karaoke
+    fun importLyricsUri(uri: Uri) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val content = withContext(Dispatchers.IO) {
+                try {
+                    app.contentResolver.openInputStream(uri)?.use { stream ->
+                        BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).readText()
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (content.isNullOrBlank()) {
+                _uiState.update { it.copy(statusMessage = "No se pudo leer el archivo de letra.") }
+                return@launch
+            }
+            updateActiveTrackLyrics(content)
+            _uiState.update { it.copy(statusMessage = "Letra importada para karaoke.") }
+        }
+    }
+
+    fun updateActiveTrackLyrics(rawLrc: String) {
+        val state = _uiState.value
+        val active = state.activeTrack
+        val parsed = LrcParser.parse(rawLrc, active.durationMs)
+        storage.saveLyricsForTrack(active.id, rawLrc)
+        _uiState.update { current ->
+            val updated = current.tracks.map { item ->
+                if (item.id == active.id) {
+                    item.copy(rawLrc = rawLrc, lyrics = parsed)
+                } else {
+                    item
+                }
+            }
+            current.copy(tracks = updated)
+        }
+    }
+
+    fun requestAiLyricsForActiveTrack() {
+        val active = _uiState.value.activeTrack
+        viewModelScope.launch {
+            when (val res = lyricsAiRepository.requestLyricsForTrack(active.title, active.artist)) {
+                is LyricsAiResult.RequiresFirebase -> {
+                    _uiState.update {
+                        it.copy(
+                            lyricsAiBanner = LyricsAiBannerState(
+                                showNotice = true,
+                                message = res.message,
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun adjustLyricOffset(deltaMs: Long) {
+        _uiState.update { it.copy(lyricOffsetMs = (it.lyricOffsetMs + deltaMs).coerceIn(-10_000L, 10_000L)) }
+    }
+
+    fun resetLyricOffset() {
+        _uiState.update { it.copy(lyricOffsetMs = 0L) }
+    }
+
+    fun adjustKaraokeFontScale(delta: Float) {
+        _uiState.update { it.copy(karaokeFontScale = (it.karaokeFontScale + delta).coerceIn(0.8f, 1.5f)) }
+    }
+
+    fun onMicPermissionResult(granted: Boolean, forKaraoke: Boolean) {
+        _uiState.update { it.copy(micPermissionGranted = granted) }
+        if (granted) {
+            audioEngine.startMic()
+            if (forKaraoke) {
+                _uiState.update { it.copy(karaokeVocalMonitor = true) }
+            } else {
+                _uiState.update { it.copy(config = it.config.copy(audioSource = AudioSourceMode.MICROPHONE)) }
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    karaokeVocalMonitor = false,
+                    statusMessage = "Permiso de micrófono denegado — usando audio interno.",
+                )
+            }
+        }
+    }
+
+    fun toggleKaraokeVocalMonitor() {
+        val enable = !_uiState.value.karaokeVocalMonitor
+        if (enable) {
+            audioEngine.startMic()
+        } else if (_uiState.value.config.audioSource != AudioSourceMode.MICROPHONE) {
+            audioEngine.stopMic()
+        }
+        _uiState.update { it.copy(karaokeVocalMonitor = enable) }
+    }
+
+    // Visualizer configuration
+    fun updateConfig(transform: (VisualizerConfig) -> VisualizerConfig) {
+        val updated = transform(_uiState.value.config)
+        if (updated.audioSource == AudioSourceMode.MICROPHONE && _uiState.value.micPermissionGranted) {
+            audioEngine.startMic()
+        } else if (!_uiState.value.karaokeVocalMonitor) {
+            audioEngine.stopMic()
+        }
+        _uiState.update { it.copy(config = updated) }
+    }
+
+    fun setWaveShape(shape: WaveShape) = updateConfig { it.copy(shape = shape) }
+    fun setPalette(paletteId: String) = updateConfig { it.copy(paletteId = paletteId) }
+    fun setAudioSource(mode: AudioSourceMode) = updateConfig { it.copy(audioSource = mode) }
+    fun setVuLayout(layout: VuLayout) = updateConfig { it.copy(vuLayout = layout) }
+    fun setVuColorMode(mode: VuColorMode) = updateConfig { it.copy(vuColorMode = mode) }
+    fun setBackgroundStyle(style: BackgroundStyle) = updateConfig { it.copy(backgroundStyle = style) }
+
+    fun saveCurrentPreset(name: String) {
+        val clean = name.trim().ifBlank { "Escena ${_uiState.value.presets.size + 1}" }
+        val newPreset = SavedPreset(
+            id = "preset_${UUID.randomUUID()}",
+            name = clean,
+            config = _uiState.value.config,
+        )
+        val updated = _uiState.value.presets + newPreset
+        storage.savePresets(updated)
+        _uiState.update { it.copy(presets = updated, statusMessage = "Escena guardada: $clean") }
+    }
+
+    fun applyPreset(preset: SavedPreset) {
+        _uiState.update { it.copy(config = preset.config, statusMessage = "Escena aplicada: ${preset.name}") }
+    }
+
+    fun deletePreset(id: String) {
+        val updated = _uiState.value.presets.filterNot { it.id == id }
+        storage.savePresets(updated)
+        _uiState.update { it.copy(presets = updated) }
+    }
+
+    fun resetVisualizer() {
+        _uiState.update {
+            it.copy(
+                config = VisualizerConfig(
+                    paletteId = BuiltInPalettes.RAINBOW.id,
+                    audioSource = AudioSourceMode.PLAYER,
+                ),
+                statusMessage = "Visualizador reiniciado.",
+            )
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        mediaController.release()
+        audioEngine.release()
+    }
+}

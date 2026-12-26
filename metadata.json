@@ -1,0 +1,6 @@
+{
+  "name": "OndaPrisma",
+  "description": "Visualizador de onda sinusoidal arcoíris en tiempo real con reproductor MP3/WAV, letras sincronizadas con IA, modo karaoke, vúmetro LED y paletas como Rainbow, Rastafari y EVA-01.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
