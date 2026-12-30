@@ -21,7 +21,7 @@ jobs:
       - name: Test launcher safety
         run: |
           bash -n scripts/ondaprisma.sh
-          python3 -m unittest discover -s tests -p 'test_launcher.py' -v
+          python3 -m unittest discover -s tests -p 'test_*.py' -v
       - name: Test production DSP, WAV, LRC and transport on JVM
         run: bash scripts/ondaprisma.sh test
       - name: Upload DSP test reports
@@ -46,7 +46,7 @@ jobs:
         with:
           packages: 'platform-tools'
       - name: Install project Android SDK
-        run: sdkmanager "platforms;android-37" "build-tools;36.0.0"
+        run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
       - name: Generate temporary debug signing key
         run: |
           if [ ! -f debug.keystore ]; then
