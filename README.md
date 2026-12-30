@@ -104,7 +104,7 @@ Las advertencias de Firebase/firma no son fallos del motor offline. `--strict` d
 
 ## Desarrollo y pruebas
 
-Requisitos definidos por el proyecto existente: JDK 21, Android SDK 37 y Gradle Wrapper. La configuración Firebase y las claves de firma de release se gestionan por separado. No se publican credenciales.
+Requisitos definidos por el proyecto existente: JDK 21, Android SDK 37.0 (`sdkmanager "platforms;android-37.0" "build-tools;36.0.0"`) y Gradle Wrapper. La configuración Firebase y las claves de firma de release se gestionan por separado. No se publican credenciales.
 
 ```bash
 # Generar llave de pruebas solo si no existe (no sustituye una llave de distribución).
