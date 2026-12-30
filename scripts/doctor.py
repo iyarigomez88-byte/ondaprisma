@@ -12,11 +12,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def required_sdk(root):
+    """Return the SDK package suffix (37.0, 36.1, or legacy 36)."""
     gradle = (root / "app/build.gradle.kts").read_text(encoding="utf-8")
-    match = re.search(r"compileSdk\s*\{\s*version\s*=\s*release\((\d+)\)", gradle)
-    if not match:
-        match = re.search(r"compileSdk\s*=\s*(\d+)", gradle)
-    return int(match.group(1)) if match else None
+    match = re.search(r"compileSdk\s*\{\s*version\s*=\s*release\((\d+)\)(?:\s*\{([^}]*)\})?", gradle)
+    if match:
+        major = int(match.group(1))
+        minor_match = re.search(r"minorApiLevel\s*=\s*(\d+)", match.group(2) or "")
+        minor = int(minor_match.group(1)) if minor_match else 0
+    else:
+        match = re.search(r"compileSdk\s*=\s*(\d+)\b", gradle)
+        if not match:
+            return None
+        major, minor = int(match.group(1)), 0
+    # SDK Manager uses the dotted major.minor identifier for API 37+.
+    return f"{major}.{minor}" if major >= 37 or minor else str(major)
+
+
+def platform_installed(sdk, version):
+    return bool(sdk and version and (sdk / "platforms" / f"android-{version}" / "android.jar").is_file())
 
 
 def sdk_location(root):
@@ -85,8 +98,8 @@ def diagnose(root=ROOT, scope="android"):
         version = required_sdk(root)
     except OSError:
         version = None
-    add("Plataforma Android", bool(sdk and version and (sdk / "platforms" / f"android-{version}" / "android.jar").is_file()),
-        f"Se requiere platform android-{version}." if version else "No se detectó compileSdk.", True)
+    add("Plataforma Android", platform_installed(sdk, version),
+        f"Se requiere SDK Manager: platforms;android-{version}." if version else "No se detectó compileSdk.", True)
     add("Build tools", bool(sdk and (sdk / "build-tools").is_dir() and any((sdk / "build-tools").iterdir())),
         "Instala Android SDK Build-Tools si faltan; Gradle puede requerir una versión concreta.", True)
     add("Firma debug", (root / "debug.keystore").is_file(),
