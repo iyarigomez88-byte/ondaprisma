@@ -18,8 +18,12 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Test production DSP and WAV on JVM
-        run: python3 scripts/test-dsp.py
+      - name: Test launcher safety
+        run: |
+          bash -n scripts/ondaprisma.sh
+          python3 -m unittest discover -s tests -p 'test_launcher.py' -v
+      - name: Test production DSP, WAV, LRC and transport on JVM
+        run: bash scripts/ondaprisma.sh test
       - name: Upload DSP test reports
         if: always()
         uses: actions/upload-artifact@v4
