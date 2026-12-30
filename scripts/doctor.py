@@ -52,7 +52,7 @@ def java_version():
     return int(match.group(1)) if result.returncode == 0 and match else None
 
 
-def diagnose(root=ROOT):
+def diagnose(root=ROOT, scope="android"):
     records = []
 
     def add(name, passed, message, required=False):
@@ -60,7 +60,22 @@ def diagnose(root=ROOT):
                         "message": message, "required": required})
 
     jdk = java_version()
-    add("Java", jdk is not None and jdk >= 17, f"Java {jdk}; CI usa 21." if jdk else "Instala JDK 21.", True)
+    minimum = 17 if scope == "jvm" else 21
+    add("Java", jdk is not None and jdk >= minimum,
+        f"Java {jdk}; mínimo {minimum}." if jdk else f"Instala JDK {minimum} o superior.", True)
+    if scope == "jvm":
+        add("Maven", bool(shutil.which("mvn") or shutil.which("mvn.cmd")),
+            "Necesario para ejecutar las pruebas Kotlin/JVM.", True)
+        required = ["qa/dsp-jvm/pom.xml", "scripts/test-dsp.py"]
+        for flavor, names in [
+            ("main", ["SignalDsp.kt", "WavEnvelope.kt", "LrcParser.kt", "PlaybackIntent.kt"]),
+            ("test", ["SignalDspTest.kt", "WavEnvelopeTest.kt", "LrcParserTest.kt", "PlaybackIntentTest.kt"]),
+        ]:
+            required.extend(f"app/src/{flavor}/java/com/example/audio/{name}" for name in names)
+        required.append("app/src/main/java/com/example/model/AudioTrackModels.kt")
+        missing = [name for name in required if not (root / name).is_file()]
+        add("Fuentes JVM", not missing, "Faltan: " + ", ".join(missing) if missing else "Fuentes y pruebas presentes.", True)
+        return records
     add("Gradle Wrapper", all((root / p).is_file() for p in [
         "gradlew", "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties"]),
         "Verifica que el checkout incluya gradlew, el JAR y las propiedades del wrapper.", True)
@@ -89,12 +104,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="Salida estructurada.")
     parser.add_argument("--strict", action="store_true", help="Código 1 si falla un requisito de build.")
+    parser.add_argument("--scope", choices=["android", "jvm"], default="android",
+                        help="Diagnóstico del APK o de pruebas JVM sin Android SDK.")
     args = parser.parse_args()
-    records = diagnose()
+    records = diagnose(scope=args.scope)
     if args.json:
-        print(json.dumps({"project": "OndaPrisma", "checks": records}, ensure_ascii=False, indent=2))
+        print(json.dumps({"project": "OndaPrisma", "scope": args.scope, "checks": records}, ensure_ascii=False, indent=2))
     else:
-        print("OndaPrisma | Doctor")
+        print(f"OndaPrisma | Doctor · {args.scope}")
         for record in records:
             print(f"[{record['status']}] {record['name']}: {record['message']}")
     return int(args.strict and any(record["status"] == "FAIL" for record in records))
