@@ -2,6 +2,8 @@ package com.example.viewmodel
 
 import android.app.Application
 import android.net.Uri
+import android.os.SystemClock
+import android.provider.OpenableColumns
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -20,7 +22,6 @@ import com.example.model.AudioTrackItem
 import com.example.model.BackgroundStyle
 import com.example.model.BuiltInPalettes
 import com.example.model.LoopMode
-import com.example.model.LyricLine
 import com.example.model.LyricsAiBannerState
 import com.example.model.SavedPreset
 import com.example.model.TrackSourceType
@@ -28,6 +29,7 @@ import com.example.model.VisualizerConfig
 import com.example.model.VuColorMode
 import com.example.model.VuLayout
 import com.example.model.WaveShape
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -48,17 +50,17 @@ data class StudioUiState(
     val config: VisualizerConfig = VisualizerConfig(audioSource = AudioSourceMode.PLAYER),
     val presets: List<SavedPreset> = emptyList(),
     val tracks: List<AudioTrackItem> = emptyList(),
-    val activeTrackId: String = LrcParser.DEMO_TRACK_ID,
+    val activeTrackId: String = "",
     val isPlaying: Boolean = false,
     val isFrozen: Boolean = false,
     val isFullscreen: Boolean = false,
     val showStudioSheet: Boolean = false,
     val showLyricsEditor: Boolean = false,
     val positionMs: Long = 0L,
-    val durationMs: Long = 60_000L,
+    val durationMs: Long = 0L,
     val volume: Float = 0.85f,
     val playbackSpeed: Float = 1.0f,
-    val loopMode: LoopMode = LoopMode.ALL,
+    val loopMode: LoopMode = LoopMode.OFF,
     val shuffleEnabled: Boolean = false,
     val karaokeVocalMonitor: Boolean = false,
     val karaokeFontScale: Float = 1.0f,
@@ -73,10 +75,16 @@ data class StudioUiState(
     val micVocalLevel: Float = 0f,
 ) {
     val activeTrack: AudioTrackItem
-        get() = tracks.firstOrNull { it.id == activeTrackId } ?: tracks.firstOrNull() ?: LrcParser.createDemoTrack()
+        get() = tracks.firstOrNull { it.id == activeTrackId } ?: EMPTY_TRACK
+
+    val hasActiveTrack: Boolean get() = activeTrack.uriString != null
+
+    companion object {
+        private val EMPTY_TRACK = AudioTrackItem("", "Sin canción", "Carga tu audio local", "", 0L)
+    }
 
     val effectiveLyricPositionMs: Long
-        get() = (positionMs + lyricOffsetMs).coerceAtLeast(0L)
+        get() = positionMs + lyricOffsetMs
 
     val activeLyricIndex: Int
         get() = LrcParser.findActiveIndex(activeTrack.lyrics, effectiveLyricPositionMs)
@@ -104,7 +112,8 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
     private val lyricsAiRepository: LyricsAiRepository = FirebaseLyricsAiRepository()
     private val audioEngine = AudioAnalyzerEngine()
     private var activeLyricsJob: Job? = null
-    private val attemptedAutoLyricsIds = mutableSetOf<String>()
+    private var renderJob: Job? = null
+    private var foreground = true
 
     private val mediaController = MediaPlayerController(
         context = application,
@@ -113,17 +122,17 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
             audioEngine.clearPlaybackPcm()
             _uiState.update { it.copy(isPlaying = false, statusMessage = msg) }
         },
-        onAudioCapture = { wave, fft, rateHz ->
-            audioEngine.feedPlaybackPcm(wave, fft, rateHz)
-        },
+        onAudioCapture = { wave -> audioEngine.feedPlaybackPcm(wave) },
     )
 
+    private val restoredTracks = storage.loadLocalTracks().filter { it.sourceType == TrackSourceType.LOCAL_FILE && it.uriString != null }
     private val _uiState = MutableStateFlow(
         StudioUiState(
             config = storage.loadLastConfig().copy(audioSource = AudioSourceMode.PLAYER),
             presets = storage.loadPresets(),
-            tracks = listOf(loadDemoTrackWithSavedLyrics()) + storage.loadLocalTracks(),
-            durationMs = 60_000L,
+            tracks = restoredTracks,
+            activeTrackId = restoredTracks.firstOrNull()?.id.orEmpty(),
+            durationMs = restoredTracks.firstOrNull()?.durationMs ?: 0L,
         )
     )
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
@@ -132,22 +141,13 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
         startRenderLoop()
     }
 
-    private fun loadDemoTrackWithSavedLyrics(): AudioTrackItem {
-        val demo = LrcParser.createDemoTrack()
-        val saved = storage.loadLyricsForTrack(demo.id)
-        return if (saved != null) {
-            demo.copy(rawLrc = saved, lyrics = LrcParser.parse(saved, demo.durationMs))
-        } else {
-            demo
-        }
-    }
-
     private fun startRenderLoop() {
-        viewModelScope.launch {
-            var lastTimeMs = System.currentTimeMillis()
+        if (renderJob?.isActive == true) return
+        renderJob = viewModelScope.launch {
+            var lastTimeMs = SystemClock.elapsedRealtime()
             while (isActive) {
-                val now = System.currentTimeMillis()
-                val dtMs = (now - lastTimeMs).coerceIn(16L, 80L)
+                val now = SystemClock.elapsedRealtime()
+                val dtMs = (now - lastTimeMs).coerceIn(1L, 250L)
                 lastTimeMs = now
                 val dtSec = dtMs / 1000f
 
@@ -156,20 +156,16 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                 var newDurationMs = state.durationMs
                 var stillPlaying = state.isPlaying
 
-                if (state.activeTrack.sourceType == TrackSourceType.LOCAL_FILE) {
-                    val uri = state.activeTrack.uriString
-                    if (uri != null && mediaController.hasLoaded(uri)) {
+                val uri = state.activeTrack.uriString
+                if (uri != null && mediaController.hasRequested(uri)) {
+                    if (mediaController.hasLoaded(uri)) {
                         newPosMs = mediaController.currentPositionMs
                         val realDur = mediaController.durationMs
                         if (realDur > 0L) newDurationMs = realDur
-                        stillPlaying = mediaController.isPlaying
                     }
-                } else if (state.isPlaying) {
-                    newPosMs = (state.positionMs + (dtMs * state.playbackSpeed).toLong())
-                    if (newPosMs >= state.durationMs) {
-                        handleTrackCompleted()
-                        newPosMs = 0L
-                    }
+                    stillPlaying = mediaController.wantsPlayback
+                } else {
+                    stillPlaying = false
                 }
 
                 // Manage audible tone synthesizer state
@@ -211,6 +207,7 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                     it.copy(
                         positionMs = newPosMs,
                         durationMs = newDurationMs,
+                        isPlaying = stillPlaying,
                         audioFrame = frame,
                         micVocalLevel = vocalLevel,
                         micVocalPitchHz = vocalPitch,
@@ -218,7 +215,36 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                     )
                 }
 
-                delay(33L)
+                delay(if (state.activeTab == AppTab.STAGE && !state.isFrozen) 16L else 33L)
+            }
+        }
+    }
+
+    fun onForegroundChanged(active: Boolean) {
+        foreground = active
+        if (active) {
+            startRenderLoop()
+        } else {
+            renderJob?.cancel()
+            renderJob = null
+            audioEngine.stopMic()
+            audioEngine.stopTone()
+            audioEngine.clearPlaybackPcm()
+            mediaController.pause()
+            _uiState.update {
+                it.copy(
+                    isPlaying = false,
+                    karaokeVocalMonitor = false,
+                    config = it.config.copy(
+                        audioSource = if (it.config.audioSource == AudioSourceMode.MICROPHONE)
+                            AudioSourceMode.PLAYER else it.config.audioSource,
+                        audibleTone = false,
+                    ),
+                    audioFrame = AudioFrame.empty(),
+                    micVocalLevel = 0f,
+                    micVocalPitchHz = 0f,
+                    micVocalNote = "--",
+                )
             }
         }
     }
@@ -276,7 +302,7 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun setLyricsEditorVisible(visible: Boolean) {
-        _uiState.update { it.copy(showLyricsEditor = visible) }
+        _uiState.update { it.copy(showLyricsEditor = visible && it.hasActiveTrack) }
     }
 
     fun toggleFreeze() {
@@ -288,36 +314,28 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun dismissLyricsAiNotice() {
+        activeLyricsJob?.cancel()
         _uiState.update { it.copy(lyricsAiBanner = LyricsAiBannerState()) }
     }
 
     // Audio playback controls
     fun togglePlayPause() {
         val state = _uiState.value
-        val track = state.activeTrack
+        val uri = state.activeTrack.uriString ?: return
         if (state.config.audioSource != AudioSourceMode.PLAYER) {
-            _uiState.update { it.copy(config = it.config.copy(audioSource = AudioSourceMode.PLAYER)) }
+            updateConfig { it.copy(audioSource = AudioSourceMode.PLAYER) }
         }
-        if (track.sourceType == TrackSourceType.LOCAL_FILE && track.uriString != null) {
-            if (!mediaController.hasLoaded(track.uriString)) {
-                mediaController.prepareAndPlay(track.uriString, state.positionMs, autoPlay = true)
-                _uiState.update { it.copy(isPlaying = true, isFrozen = false) }
-            } else if (state.isPlaying) {
-                mediaController.pause()
-                audioEngine.clearPlaybackPcm()
-                _uiState.update { it.copy(isPlaying = false) }
-            } else {
-                mediaController.refreshVisualizerAttachment()
-                mediaController.play()
-                _uiState.update { it.copy(isPlaying = true, isFrozen = false) }
-            }
+        val playing = if (!mediaController.hasRequested(uri)) {
+            mediaController.prepareAndPlay(uri, state.positionMs, autoPlay = true)
+        } else if (mediaController.wantsPlayback) {
+            mediaController.pause()
+            audioEngine.clearPlaybackPcm()
+            false
         } else {
-            val nextPlaying = !state.isPlaying
-            if (!nextPlaying) {
-                audioEngine.clearPlaybackPcm()
-            }
-            _uiState.update { it.copy(isPlaying = nextPlaying, isFrozen = false) }
+            mediaController.play()
+            mediaController.wantsPlayback
         }
+        _uiState.update { it.copy(isPlaying = playing, isFrozen = false) }
     }
 
     fun playTrack(trackId: String) {
@@ -334,13 +352,12 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                 lyricsAiBanner = LyricsAiBannerState(),
             )
         }
+        if (!_uiState.value.karaokeVocalMonitor) audioEngine.stopMic()
         audioEngine.clearPlaybackPcm()
+        activeLyricsJob?.cancel()
         if (target.sourceType == TrackSourceType.LOCAL_FILE && target.uriString != null) {
             mediaController.prepareAndPlay(target.uriString, startPositionMs = 0L, autoPlay = true)
             mediaController.refreshVisualizerAttachment()
-            if (target.lyrics.isEmpty() && target.id !in attemptedAutoLyricsIds) {
-                requestAiLyricsForActiveTrack(isAuto = true)
-            }
         } else {
             mediaController.pause()
         }
@@ -372,6 +389,7 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
 
     private fun handleTrackCompleted() {
         val state = _uiState.value
+        if (!state.hasActiveTrack || !foreground) return
         when (state.loopMode) {
             LoopMode.ONE -> {
                 seekTo(0L)
@@ -397,14 +415,19 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                     skipNext()
                 } else {
                     audioEngine.clearPlaybackPcm()
+                    mediaController.pause()
+                    mediaController.seekTo(0L)
                     _uiState.update { it.copy(isPlaying = false, positionMs = 0L) }
                 }
             }
         }
     }
 
+    fun seekToLyric(positionMs: Long) = seekTo(positionMs - _uiState.value.lyricOffsetMs)
+
     fun seekTo(positionMs: Long) {
-        val safe = positionMs.coerceIn(0L, _uiState.value.durationMs.coerceAtLeast(1_000L))
+        if (!_uiState.value.hasActiveTrack) return
+        val safe = positionMs.coerceIn(0L, _uiState.value.durationMs.coerceAtLeast(0L))
         if (_uiState.value.activeTrack.sourceType == TrackSourceType.LOCAL_FILE) {
             mediaController.seekTo(safe)
         }
@@ -437,32 +460,61 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun removeTrack(trackId: String) {
-        if (trackId == LrcParser.DEMO_TRACK_ID) return
         val current = _uiState.value
         val remaining = current.tracks.filterNot { it.id == trackId }
-        if (current.activeTrackId == trackId && remaining.isNotEmpty()) {
+        if (current.activeTrackId == trackId) {
+            activeLyricsJob?.cancel()
             mediaController.release()
             audioEngine.clearPlaybackPcm()
             _uiState.update {
                 it.copy(
                     tracks = remaining,
-                    activeTrackId = remaining.first().id,
+                    activeTrackId = remaining.firstOrNull()?.id.orEmpty(),
                     positionMs = 0L,
-                    durationMs = remaining.first().durationMs,
+                    durationMs = remaining.firstOrNull()?.durationMs ?: 0L,
+                    lyricOffsetMs = 0L,
+                    lyricsAiBanner = LyricsAiBannerState(),
+                    showLyricsEditor = false,
                     isPlaying = false,
                 )
             }
         } else {
             _uiState.update { it.copy(tracks = remaining) }
         }
-        attemptedAutoLyricsIds.remove(trackId)
         storage.saveLocalTracks(_uiState.value.tracks)
+    }
+
+    private fun displayName(uri: Uri): String {
+        val resolver = getApplication<Application>().contentResolver
+        return try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            } ?: uri.lastPathSegment.orEmpty()
+        } catch (_: Exception) { uri.lastPathSegment.orEmpty() }
+    }
+
+    private suspend fun readLyrics(uri: Uri): String? = withContext(Dispatchers.IO) {
+        try {
+            getApplication<Application>().contentResolver.openInputStream(uri)?.use { stream ->
+                val reader = BufferedReader(InputStreamReader(stream, Charsets.UTF_8))
+                val out = StringBuilder()
+                val buffer = CharArray(4096)
+                while (true) {
+                    val count = reader.read(buffer)
+                    if (count < 0) break
+                    if (out.length + count > 100_000) return@withContext null
+                    out.append(buffer, 0, count)
+                }
+                out.toString()
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { null }
     }
 
     fun importAudioUri(uri: Uri) = importAudioUris(listOf(uri))
 
     fun importAudioUris(uris: List<Uri>) {
-        if (uris.isEmpty()) return
+        if (uris.isEmpty() || _uiState.value.isImportingAudio) return
         val localUris = uris.filter { uri ->
             val scheme = uri.scheme?.lowercase().orEmpty()
             scheme == "content" || scheme == "file"
@@ -475,12 +527,35 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         val app = getApplication<Application>()
-        _uiState.update { it.copy(isImportingAudio = true, statusMessage = null) }
+        activeLyricsJob?.cancel()
+        _uiState.update { it.copy(isImportingAudio = true, statusMessage = null, lyricsAiBanner = LyricsAiBannerState()) }
         viewModelScope.launch {
+            val named = withContext(Dispatchers.IO) { localUris.distinct().map { it to displayName(it) } }
+            val sidecars = named.filter { (_, name) -> name.substringAfterLast('.', "").lowercase() in setOf("lrc", "txt") }
+            val sidecarsByStem = sidecars.groupBy { (_, name) -> name.substringBeforeLast('.').lowercase() }
             val loadedTracks = mutableListOf<AudioTrackItem>()
-            for (uri in localUris) {
-                val meta = WaveformExtractor.extractMetadataAndWaveform(app, uri)
+            val linkedSidecars = mutableSetOf<Uri>()
+            for ((uri, name) in named.filterNot { it in sidecars }) {
+                val meta = try {
+                    WaveformExtractor.extractMetadataAndWaveform(app, uri)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    continue
+                }
                 val id = "local_${uri.toString().hashCode()}"
+                val matching = sidecarsByStem[name.substringBeforeLast('.').lowercase()].orEmpty()
+                    .sortedBy { if (it.second.endsWith(".lrc", ignoreCase = true)) 0 else 1 }
+                val candidate = matching.firstOrNull()?.takeIf { first ->
+                    matching.count { it.second.substringAfterLast('.').equals(first.second.substringAfterLast('.'), true) } == 1
+                }
+                val imported = candidate?.let { readLyrics(it.first) }?.takeIf {
+                    LrcParser.parse(it, meta.durationMs).isNotEmpty()
+                }
+                if (imported != null && candidate != null) {
+                    storage.saveLyricsForTrack(id, imported, LrcParser.parse(imported, meta.durationMs).any { !it.isTimestamped })
+                    linkedSidecars.add(candidate.first)
+                }
                 val savedLyrics = storage.loadLyricsForTrack(id).orEmpty()
                 loadedTracks.add(
                     AudioTrackItem(
@@ -492,8 +567,10 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                         uriString = uri.toString(),
                         sourceType = TrackSourceType.LOCAL_FILE,
                         waveform = meta.waveform,
+                        waveformEstimated = meta.waveformEstimated,
                         lyrics = LrcParser.parse(savedLyrics, meta.durationMs),
                         rawLrc = savedLyrics,
+                        lyricsEstimated = storage.loadLyricsEstimated(id),
                     )
                 )
             }
@@ -501,56 +578,50 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
             val firstNew = loadedTracks.firstOrNull()
             if (firstNew == null) {
                 _uiState.update {
-                    it.copy(isImportingAudio = false, statusMessage = "No se pudieron cargar los archivos locales.")
+                    it.copy(isImportingAudio = false, statusMessage = "No se pudieron cargar los audios. Selecciona audio y LRC/TXT del mismo nombre.")
                 }
                 return@launch
             }
 
+            activeLyricsJob?.cancel()
             _uiState.update { state ->
                 val newIds = loadedTracks.map { it.id }.toSet()
                 val merged = state.tracks.filterNot { it.id in newIds } + loadedTracks
                 state.copy(
                     tracks = merged,
                     activeTrackId = firstNew.id,
+                    lyricsAiBanner = LyricsAiBannerState(),
+                    lyricOffsetMs = 0L,
                     positionMs = 0L,
                     durationMs = firstNew.durationMs,
                     isImportingAudio = false,
-                    isPlaying = true,
+                    isPlaying = foreground,
                     activeTab = AppTab.PLAYER,
                     config = state.config.copy(audioSource = AudioSourceMode.PLAYER),
-                    statusMessage = if (loadedTracks.size == 1) {
-                        "Local cargado: ${firstNew.title} (${firstNew.format})"
-                    } else {
-                        "${loadedTracks.size} audios locales cargados"
-                    },
+                    statusMessage = "${loadedTracks.size} audio(s) cargado(s) • ${linkedSidecars.size} letra(s) vinculada(s)" +
+                        if (sidecars.size > linkedSidecars.size) " • algunas letras no coincidieron" else "",
                 )
             }
             storage.saveLocalTracks(_uiState.value.tracks)
             audioEngine.clearPlaybackPcm()
             firstNew.uriString?.let { uriStr ->
-                mediaController.prepareAndPlay(uriStr, startPositionMs = 0L, autoPlay = true)
-            }
-            if (firstNew.lyrics.isEmpty()) {
-                requestAiLyricsForActiveTrack(isAuto = true)
+                mediaController.prepareAndPlay(uriStr, startPositionMs = 0L, autoPlay = foreground)
             }
         }
     }
 
     // Lyrics & Karaoke
     fun importLyricsUri(uri: Uri) {
-        val app = getApplication<Application>()
+        val targetId = _uiState.value.activeTrackId
+        if (!_uiState.value.hasActiveTrack) return
         viewModelScope.launch {
-            val content = withContext(Dispatchers.IO) {
-                try {
-                    app.contentResolver.openInputStream(uri)?.use { stream ->
-                        BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).readText()
-                    }
-                } catch (_: Exception) {
-                    null
-                }
-            }
+            val content = readLyrics(uri)
             if (content.isNullOrBlank()) {
                 _uiState.update { it.copy(statusMessage = "No se pudo leer el archivo de letra.") }
+                return@launch
+            }
+            if (_uiState.value.activeTrackId != targetId) {
+                _uiState.update { it.copy(statusMessage = "La pista cambió. Vuelve a importar la letra.") }
                 return@launch
             }
             updateActiveTrackLyrics(content)
@@ -561,27 +632,29 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
     fun updateActiveTrackLyrics(rawLrc: String) {
         val state = _uiState.value
         val active = state.activeTrack
+        if (!state.hasActiveTrack) return
+        activeLyricsJob?.cancel()
         val parsed = LrcParser.parse(rawLrc, active.durationMs)
-        storage.saveLyricsForTrack(active.id, rawLrc)
+        val estimated = parsed.any { !it.isTimestamped }
+        storage.saveLyricsForTrack(active.id, rawLrc, estimated)
         _uiState.update { current ->
             val updated = current.tracks.map { item ->
                 if (item.id == active.id) {
-                    item.copy(rawLrc = rawLrc, lyrics = parsed)
+                    item.copy(rawLrc = rawLrc, lyrics = parsed, lyricsEstimated = estimated)
                 } else {
                     item
                 }
             }
-            current.copy(tracks = updated)
+            current.copy(tracks = updated, lyricsAiBanner = LyricsAiBannerState())
         }
+        storage.saveLocalTracks(_uiState.value.tracks)
     }
 
-    fun requestAiLyricsForActiveTrack(isAuto: Boolean = false) {
+    fun requestAiLyricsForActiveTrack(expectedTrackId: String) {
         val active = _uiState.value.activeTrack
         val targetTrackId = active.id
-        if (isAuto && targetTrackId in attemptedAutoLyricsIds) return
-        if (!isAuto && _uiState.value.lyricsAiBanner.isGenerating) return
-
-        attemptedAutoLyricsIds.add(targetTrackId)
+        val uri = active.uriString ?: return
+        if (targetTrackId != expectedTrackId || _uiState.value.lyricsAiBanner.isGenerating) return
         activeLyricsJob?.cancel()
 
         _uiState.update {
@@ -590,26 +663,24 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                     showNotice = true,
                     isGenerating = true,
                     isError = false,
-                    message = if (isAuto) {
-                        "Sacando letra automáticamente con Gemini..."
-                    } else {
-                        "Generando letra karaoke sincronizada con Gemini..."
-                    },
+                    message = "Analizando audio para sincronizar letra…",
                 )
             )
         }
 
         activeLyricsJob = viewModelScope.launch {
             when (
-                val res = lyricsAiRepository.generateKaraokeLyricsLrc(
-                    title = active.title,
-                    artist = active.artist,
+                val res = lyricsAiRepository.alignKaraokeLyrics(
+                    context = getApplication<Application>(),
+                    uri = Uri.parse(uri),
+                    format = active.format,
                     durationMs = active.durationMs,
+                    suppliedLyrics = active.lyrics.map { it.text },
                 )
             ) {
                 is LyricsAiResult.Success -> {
-                    val parsed = LrcParser.parse(res.lrcText, active.durationMs)
-                    if (parsed.isEmpty()) {
+                    val parsed = LrcParser.validateAlignment(res.lrcText, active.durationMs, active.lyrics.map { it.text })
+                    if (parsed.isNullOrEmpty()) {
                         if (_uiState.value.activeTrackId == targetTrackId) {
                             _uiState.update {
                                 it.copy(
@@ -623,11 +694,12 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                             }
                         }
                     } else {
-                        storage.saveLyricsForTrack(targetTrackId, res.lrcText)
+                        if (_uiState.value.tracks.none { it.id == targetTrackId }) return@launch
+                        storage.saveLyricsForTrack(targetTrackId, res.lrcText, estimated = true)
                         _uiState.update { current ->
                             val updated = current.tracks.map { item ->
                                 if (item.id == targetTrackId) {
-                                    item.copy(rawLrc = res.lrcText, lyrics = parsed)
+                                    item.copy(rawLrc = res.lrcText, lyrics = parsed, lyricsEstimated = true)
                                 } else {
                                     item
                                 }
@@ -637,7 +709,7 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
                                 tracks = updated,
                                 lyricsAiBanner = if (isStillActive) LyricsAiBannerState() else current.lyricsAiBanner,
                                 statusMessage = if (isStillActive) {
-                                    "Letra karaoke lista con Gemini (${parsed.size} líneas)."
+                                    "Letra alineada con audio (tiempos estimados) (${parsed.size} líneas)."
                                 } else {
                                     current.statusMessage
                                 },
@@ -717,7 +789,7 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
     // Visualizer configuration
     fun updateConfig(transform: (VisualizerConfig) -> VisualizerConfig) {
         val updated = transform(_uiState.value.config)
-        if (updated.audioSource == AudioSourceMode.MICROPHONE && _uiState.value.micPermissionGranted) {
+        if (foreground && updated.audioSource == AudioSourceMode.MICROPHONE && _uiState.value.micPermissionGranted) {
             audioEngine.startMic()
         } else if (!_uiState.value.karaokeVocalMonitor) {
             audioEngine.stopMic()
@@ -746,7 +818,8 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun applyPreset(preset: SavedPreset) {
-        _uiState.update { it.copy(config = preset.config, statusMessage = "Escena aplicada: ${preset.name}") }
+        updateConfig { preset.config.copy(audibleTone = false) }
+        _uiState.update { it.copy(statusMessage = "Escena aplicada: ${preset.name}") }
     }
 
     fun deletePreset(id: String) {
@@ -756,15 +829,8 @@ class OndaPrismaViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun resetVisualizer() {
-        _uiState.update {
-            it.copy(
-                config = VisualizerConfig(
-                    paletteId = BuiltInPalettes.RAINBOW.id,
-                    audioSource = AudioSourceMode.PLAYER,
-                ),
-                statusMessage = "Visualizador reiniciado.",
-            )
-        }
+        updateConfig { VisualizerConfig(paletteId = BuiltInPalettes.RAINBOW.id, audioSource = AudioSourceMode.PLAYER) }
+        _uiState.update { it.copy(statusMessage = "Visualizador reiniciado.") }
     }
 
     override fun onCleared() {

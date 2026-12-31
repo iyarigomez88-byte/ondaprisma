@@ -114,7 +114,7 @@ fun PlayerScreen(
                         color = MaterialTheme.colorScheme.onBackground,
                     )
                     Text(
-                        text = "100% local en tu dispositivo • Onda real y Karaoke",
+                        text = "Audio + LRC/TXT del mismo nombre",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -122,6 +122,7 @@ fun PlayerScreen(
                 Spacer(modifier = Modifier.width(8.dp))
                 Button(
                     onClick = onImportAudio,
+                    enabled = !state.isImportingAudio,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = palette.primaryAccent,
                         contentColor = Color.Black,
@@ -241,7 +242,7 @@ fun PlayerScreen(
                         )
                     }
 
-                    // Live automatic Gemini lyrics status banner
+                    // Gemini lyrics status banner
                     val aiBanner = state.lyricsAiBanner
                     if (aiBanner.showNotice) {
                         Surface(
@@ -319,9 +320,17 @@ fun PlayerScreen(
                         }
                     }
 
-                    // Real decoded waveform scrub bar
+                    Text(
+                        text = state.audioFrame.signalOrigin.label + " • " + when {
+                            !state.hasActiveTrack -> "Biblioteca vacía"
+                            active.waveformEstimated -> "Envolvente no verificada"
+                            else -> "Envolvente analizada"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     WaveformSeekBar(
-                        waveform = active.waveform,
+                        waveform = if (active.waveformEstimated && active.sourceType != TrackSourceType.DEMO_SYNTH) emptyList() else active.waveform,
                         progress = state.progressFraction,
                         palette = palette,
                         onSeekFraction = onSeekFraction,
@@ -362,6 +371,7 @@ fun PlayerScreen(
                         }
                         IconButton(
                             onClick = onSkipPrevious,
+                            enabled = state.hasActiveTrack,
                             modifier = Modifier.testTag("player_prev_button"),
                         ) {
                             Icon(
@@ -373,6 +383,7 @@ fun PlayerScreen(
                         }
                         FilledIconButton(
                             onClick = onTogglePlayPause,
+                            enabled = state.hasActiveTrack,
                             colors = IconButtonDefaults.filledIconButtonColors(
                                 containerColor = palette.primaryAccent,
                                 contentColor = Color.Black,
@@ -389,6 +400,7 @@ fun PlayerScreen(
                         }
                         IconButton(
                             onClick = onSkipNext,
+                            enabled = state.hasActiveTrack,
                             modifier = Modifier.testTag("player_next_button"),
                         ) {
                             Icon(

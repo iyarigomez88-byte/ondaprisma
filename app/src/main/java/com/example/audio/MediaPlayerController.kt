@@ -15,14 +15,13 @@ class MediaPlayerController(
     private val context: Context,
     private val onCompletion: () -> Unit,
     private val onError: (String) -> Unit,
-    private val onAudioCapture: (waveform: ByteArray, fft: ByteArray?, samplingRateHz: Int) -> Unit = { _, _, _ -> },
+    private val onAudioCapture: (waveform: ByteArray) -> Unit = {},
 ) {
     private var player: MediaPlayer? = null
     private var visualizer: Visualizer? = null
-    @Volatile
-    private var lastFft: ByteArray? = null
     private var currentUri: String? = null
     private var prepared = false
+    private val intent = PlaybackIntent()
     private var volume = 0.85f
     private var playbackSpeed = 1.0f
     private val prepareGeneration = AtomicInteger(0)
@@ -65,7 +64,8 @@ class MediaPlayerController(
         val gen = prepareGeneration.incrementAndGet()
         return try {
             releasePlayerOnly()
-            val mp = MediaPlayer().apply {
+            intent.request(startPositionMs, autoPlay)
+            val mp = MediaPlayer().also { player = it; currentUri = uriString }.apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -83,18 +83,19 @@ class MediaPlayerController(
                         return@setOnPreparedListener
                     }
                     prepared = true
-                    if (startPositionMs > 0L && ready.duration > 0) {
-                        ready.seekTo(startPositionMs.toInt().coerceIn(0, ready.duration))
+                    if (intent.positionMs > 0L && ready.duration > 0) {
+                        ready.seekTo(intent.positionMs.coerceIn(0L, ready.duration.toLong()).toInt())
                     }
                     applyPlaybackSpeedInternal(ready, playbackSpeed)
                     attachVisualizer(ready.audioSessionId)
-                    if (autoPlay) {
+                    if (intent.wantsPlayback) {
                         ready.start()
                         setVisualizerEnabled(true)
                     }
                 }
                 setOnCompletionListener {
                     if (gen == prepareGeneration.get()) {
+                        intent.pause()
                         setVisualizerEnabled(false)
                         this@MediaPlayerController.onCompletion()
                     }
@@ -102,8 +103,7 @@ class MediaPlayerController(
                 setOnErrorListener { _, what, extra ->
                     if (gen == prepareGeneration.get()) {
                         Log.e(TAG, "MediaPlayer error what=$what extra=$extra")
-                        prepared = false
-                        releaseVisualizer()
+                        releasePlayerOnly()
                         this@MediaPlayerController.onError("No se pudo reproducir el archivo local (código $what).")
                     }
                     true
@@ -152,7 +152,8 @@ class MediaPlayerController(
                 val range = Visualizer.getCaptureSizeRange()
                 val minCap = range.getOrNull(0) ?: 128
                 val maxCap = range.getOrNull(1) ?: 256
-                captureSize = maxCap.coerceAtLeast(minCap).coerceAtMost(256)
+                captureSize = minOf(maxCap, 1024).coerceAtLeast(minCap)
+                setScalingMode(Visualizer.SCALING_MODE_AS_PLAYED)
                 val maxRate = Visualizer.getMaxCaptureRate().coerceAtLeast(2_000)
                 setDataCaptureListener(
                     object : Visualizer.OnDataCaptureListener {
@@ -162,8 +163,7 @@ class MediaPlayerController(
                             samplingRate: Int,
                         ) {
                             if (waveform != null && waveform.isNotEmpty()) {
-                                val hz = if (samplingRate > 0) samplingRate / 1000 else 44_100
-                                onAudioCapture(waveform, lastFft, hz)
+                                if (this@MediaPlayerController.visualizer === visualizer) onAudioCapture(waveform)
                             }
                         }
 
@@ -172,14 +172,12 @@ class MediaPlayerController(
                             fft: ByteArray?,
                             samplingRate: Int,
                         ) {
-                            if (fft != null && fft.isNotEmpty()) {
-                                lastFft = fft.copyOf()
-                            }
+                            // Waveform and FFT are calculated from the same PCM snapshot in SignalDsp.
                         }
                     },
                     (maxRate / 2).coerceAtLeast(1_000),
                     true,
-                    true,
+                    false,
                 )
             }
             visualizer = v
@@ -199,7 +197,6 @@ class MediaPlayerController(
     }
 
     private fun releaseVisualizer() {
-        lastFft = null
         try {
             visualizer?.enabled = false
         } catch (_: Exception) {
@@ -213,7 +210,12 @@ class MediaPlayerController(
 
     fun hasLoaded(uriString: String): Boolean = prepared && currentUri == uriString
 
+    fun hasRequested(uriString: String): Boolean = player != null && currentUri == uriString
+
+    val wantsPlayback: Boolean get() = intent.wantsPlayback
+
     fun play() {
+        intent.play()
         try {
             if (prepared && player?.isPlaying == false) {
                 applyPlaybackSpeedInternal(player!!, playbackSpeed)
@@ -222,11 +224,14 @@ class MediaPlayerController(
                 setVisualizerEnabled(true)
             }
         } catch (e: IllegalStateException) {
+            intent.pause()
+            onError("No se pudo reanudar el audio.")
             Log.e(TAG, "play() failed", e)
         }
     }
 
     fun pause() {
+        intent.pause()
         try {
             if (prepared && player?.isPlaying == true) {
                 player?.pause()
@@ -238,11 +243,12 @@ class MediaPlayerController(
     }
 
     fun seekTo(positionMs: Long) {
+        intent.seek(positionMs)
         try {
             if (prepared) {
                 val safeDuration = (player?.duration ?: 0).coerceAtLeast(0)
                 if (safeDuration > 0) {
-                    val safe = positionMs.toInt().coerceIn(0, safeDuration)
+                    val safe = positionMs.coerceIn(0L, safeDuration.toLong()).toInt()
                     player?.seekTo(safe)
                 }
             }
@@ -284,6 +290,7 @@ class MediaPlayerController(
     }
 
     private fun releasePlayerOnly() {
+        intent.reset()
         prepared = false
         currentUri = null
         releaseVisualizer()

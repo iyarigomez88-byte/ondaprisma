@@ -1,11 +1,7 @@
 package com.example.audio
 
-import com.example.model.AudioTrackItem
 import com.example.model.LyricLine
-import com.example.model.TrackSourceType
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.sin
+import java.util.Locale
 
 object LrcParser {
     private val TIMESTAMP_REGEX = Regex("""\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?]""")
@@ -25,6 +21,8 @@ object LrcParser {
         val cleaned = stripCodeFences(raw)
         if (cleaned.isBlank()) return emptyList()
 
+        val offsetMs = Regex("""(?im)^\[offset:([+-]?\d+)]$""").find(cleaned)
+            ?.groupValues?.get(1)?.toLongOrNull()?.coerceIn(-600_000L, 600_000L) ?: 0L
         val timedLines = mutableListOf<LyricLine>()
         val untimedLines = mutableListOf<String>()
 
@@ -49,9 +47,10 @@ object LrcParser {
                             2 -> (fracRaw.toLongOrNull() ?: 0L) * 10L
                             else -> fracRaw.take(3).toLongOrNull() ?: 0L
                         }
-                        val rawTimeMs = (minutes * 60_000L) + (seconds * 1_000L) + millis
+                        if (seconds !in 0L..59L) continue
+                        val rawTimeMs = (minutes * 60_000L) + (seconds * 1_000L) + millis + offsetMs
                         val safeTimeMs = if (fallbackDurationMs > 0L) {
-                            rawTimeMs.coerceIn(0L, (fallbackDurationMs - 500L).coerceAtLeast(0L))
+                            rawTimeMs.coerceIn(0L, fallbackDurationMs)
                         } else {
                             rawTimeMs.coerceAtLeast(0L)
                         }
@@ -68,9 +67,9 @@ object LrcParser {
         }
 
         // Convert plain text lyrics into evenly spaced karaoke lines based on track duration
-        val safeDuration = fallbackDurationMs.coerceAtLeast(15_000L)
+        val safeDuration = fallbackDurationMs.takeIf { it > 0L } ?: 180_000L
         val leadInMs = (safeDuration * 0.04f).toLong().coerceAtMost(4_000L)
-        val usableMs = (safeDuration - leadInMs * 2L).coerceAtLeast(10_000L)
+        val usableMs = (safeDuration - leadInMs * 2L).coerceAtLeast(1L)
         val step = usableMs / untimedLines.size.coerceAtLeast(1)
         return untimedLines.mapIndexed { index, text ->
             LyricLine(
@@ -92,7 +91,7 @@ object LrcParser {
         val minutes = clamped / 60_000L
         val seconds = (clamped % 60_000L) / 1_000L
         val centis = (clamped % 1_000L) / 10L
-        return "%02d:%02d.%02d".format(minutes, seconds, centis)
+        return String.format(Locale.ROOT, "%02d:%02d.%02d", minutes, seconds, centis)
     }
 
     fun formatClock(timeMs: Long): String {
@@ -100,20 +99,18 @@ object LrcParser {
         val totalSeconds = clamped / 1_000L
         val minutes = totalSeconds / 60L
         val seconds = totalSeconds % 60L
-        return "%02d:%02d".format(minutes, seconds)
+        return String.format(Locale.ROOT, "%02d:%02d", minutes, seconds)
     }
 
     fun findActiveIndex(lines: List<LyricLine>, positionMs: Long): Int {
         if (lines.isEmpty()) return -1
-        var active = 0
-        for (i in lines.indices) {
-            if (lines[i].timeMs <= positionMs) {
-                active = i
-            } else {
-                break
-            }
+        var low = 0
+        var high = lines.lastIndex
+        while (low <= high) {
+            val mid = low + (high - low) / 2
+            if (lines[mid].timeMs <= positionMs) low = mid + 1 else high = mid - 1
         }
-        return active
+        return high
     }
 
     fun lineProgress(lines: List<LyricLine>, index: Int, positionMs: Long, totalDurationMs: Long): Float {
@@ -122,52 +119,34 @@ object LrcParser {
         val end = if (index + 1 < lines.size) {
             lines[index + 1].timeMs
         } else {
-            totalDurationMs.coerceAtLeast(start + 4_000L)
+            if (totalDurationMs > start) totalDurationMs else start + 4_000L
         }
         if (positionMs < start) return 0f
         if (end <= start) return 1f
         return ((positionMs - start).toFloat() / (end - start).toFloat()).coerceIn(0f, 1f)
     }
 
-    const val DEMO_TRACK_ID = "demo_rainbow_pulse"
-
-    val DEMO_RAW_LRC: String = """
-        [00:00.00]♪ Sube el volumen y siente el color ♪
-        [00:04.20]Una onda pura cruza la oscuridad
-        [00:08.50]Cada frecuencia brilla como cristal
-        [00:12.80]Rojo, naranja, oro y verde neón
-        [00:17.10]Latidos suaves que marcan el compás
-        [00:21.40]Canta con fuerza, abre tu propia voz
-        [00:25.70]La luz arcoíris sigue tu corazón
-        [00:30.00]Círculo, estrella, espiral o ADN
-        [00:34.30]Todo vibra en ritmo dentro de tu piel
-        [00:38.60]Sube más alto hasta tocar el azul
-        [00:42.90]Deja la estela brillando en violeta
-        [00:47.20]Carga tu archivo en MP3 o en WAV
-        [00:51.50]Y que la noche se vuelva un festival
-        [00:55.80]♪ Final armónico — OndaPrisma ♪
-    """.trimIndent()
-
-    fun createDemoTrack(): AudioTrackItem {
-        val durationMs = 60_000L
-        val waveform = List(96) { i ->
-            val t = i / 95f
-            val env = sin(t * PI).toFloat().coerceAtLeast(0.18f)
-            val pulse = 0.42f + 0.36f * abs(sin(t * PI * 12f).toFloat())
-            val detail = 0.14f * sin(t * PI * 27f).toFloat()
-            (env * pulse + detail).coerceIn(0.16f, 0.98f)
+    /**
+     * Reject malformed/duplicate/out-of-range AI timestamps, and never replace
+     * supplied words with altered or missing lines. Accuracy still needs listening.
+     */
+    fun validateAlignment(raw: String, durationMs: Long, suppliedLyrics: List<String>): List<LyricLine>? {
+        if (durationMs <= 0L) return null
+        val clean = stripCodeFences(raw)
+        if (clean.isBlank() || clean.length > 100_000) return null
+        val result = mutableListOf<LyricLine>()
+        for (row in clean.lines().filter { it.isNotBlank() }) {
+            val line = row.trim()
+            val match = TIMESTAMP_REGEX.find(line) ?: return null
+            if (match.range.first != 0 || TIMESTAMP_REGEX.findAll(line).count() != 1) return null
+            val parsed = parse(line, 0L).singleOrNull() ?: return null
+            if (!parsed.isTimestamped || parsed.timeMs !in 0L until durationMs) return null
+            if (result.lastOrNull()?.let { parsed.timeMs <= it.timeMs } == true) return null
+            result.add(parsed)
         }
-        return AudioTrackItem(
-            id = DEMO_TRACK_ID,
-            title = "Pulso Arcoíris (Demo Karaoke)",
-            artist = "OndaPrisma Sintetizador",
-            format = "SENO",
-            durationMs = durationMs,
-            uriString = null,
-            sourceType = TrackSourceType.DEMO_SYNTH,
-            waveform = waveform,
-            lyrics = parse(DEMO_RAW_LRC, durationMs),
-            rawLrc = DEMO_RAW_LRC,
-        )
+        if (suppliedLyrics.isNotEmpty() && result.map { it.text.trim() } != suppliedLyrics.map { it.trim() }) return null
+        return result.takeIf { it.isNotEmpty() }
     }
+
+    const val DEMO_TRACK_ID = "demo_rainbow_pulse"
 }

@@ -25,7 +25,7 @@ fun WaveformSeekBar(
     onSeekFraction: (Float) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val bars = if (waveform.isNotEmpty()) waveform else List(64) { 0.35f }
+    val bars = if (waveform.isNotEmpty()) waveform else List(64) { 0f }
     val clampedProgress = progress.coerceIn(0f, 1f)
     val latestOnSeek by rememberUpdatedState(onSeekFraction)
 
@@ -59,8 +59,8 @@ fun WaveformSeekBar(
 
         for (i in 0 until count) {
             val t = i.toFloat() / (count - 1).coerceAtLeast(1)
-            val amp = bars[i].coerceIn(0.10f, 1f)
-            val barH = (amp * size.height * 0.86f).coerceAtLeast(6.dp.toPx())
+            val amp = bars[i].coerceIn(0f, 1f)
+            val barH = (amp * size.height * 0.86f).coerceAtLeast(2.dp.toPx())
             val x = i * (barW + gap)
             val y = centerY - barH * 0.5f
             val isPlayed = t <= clampedProgress

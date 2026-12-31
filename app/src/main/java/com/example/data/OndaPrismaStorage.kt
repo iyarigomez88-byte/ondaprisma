@@ -82,6 +82,8 @@ class OndaPrismaStorage(context: Context) {
                     put("uriString", track.uriString)
                     put("rawLrc", track.rawLrc)
                     put("waveform", wf)
+                    put("waveformEstimated", track.waveformEstimated)
+                    put("lyricsEstimated", track.lyricsEstimated)
                 }
                 array.put(obj)
             }
@@ -106,7 +108,7 @@ class OndaPrismaStorage(context: Context) {
                 val wfArray = obj.optJSONArray("waveform")
                 val waveform = if (wfArray != null) {
                     List(wfArray.length()) { idx ->
-                        wfArray.optDouble(idx, 0.35).toFloat().coerceIn(0.08f, 1f)
+                        wfArray.optDouble(idx, 0.35).toFloat().coerceIn(0f, 1f)
                     }
                 } else {
                     emptyList()
@@ -121,6 +123,8 @@ class OndaPrismaStorage(context: Context) {
                         uriString = uri,
                         sourceType = TrackSourceType.LOCAL_FILE,
                         waveform = waveform,
+                        waveformEstimated = obj.optBoolean("waveformEstimated", true),
+                        lyricsEstimated = loadLyricsEstimated(id),
                         lyrics = LrcParser.parse(rawLrc, durationMs),
                         rawLrc = rawLrc,
                     )
@@ -132,9 +136,14 @@ class OndaPrismaStorage(context: Context) {
         }
     }
 
-    fun saveLyricsForTrack(trackId: String, rawLrc: String) {
-        prefs.edit().putString("$KEY_LYRICS_PREFIX$trackId", rawLrc).apply()
+    fun saveLyricsForTrack(trackId: String, rawLrc: String, estimated: Boolean = false) {
+        prefs.edit().putString("$KEY_LYRICS_PREFIX$trackId", rawLrc)
+            .putBoolean("lyrics_estimated_$trackId", estimated).apply()
     }
+
+    // Older versions generated approximate lyrics silently; unknown provenance stays marked.
+    fun loadLyricsEstimated(trackId: String): Boolean =
+        prefs.getBoolean("lyrics_estimated_$trackId", true)
 
     fun loadLyricsForTrack(trackId: String): String? {
         return prefs.getString("$KEY_LYRICS_PREFIX$trackId", null)?.takeIf { it.isNotBlank() }

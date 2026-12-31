@@ -37,6 +37,8 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material3.Icon
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -92,6 +94,7 @@ fun OndaPrismaApp(
     val snackbarHostState = remember { SnackbarHostState() }
     var micRequestForKaraoke by remember { mutableStateOf(false) }
     var showBrandSplash by remember { mutableStateOf(true) }
+    var aiConsentTrackId by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         val hasMic = ContextCompat.checkSelfPermission(
@@ -172,6 +175,24 @@ fun OndaPrismaApp(
         secondaryAccent = palette.secondaryAccent,
         tertiaryAccent = palette.tertiaryAccent,
     ) {
+        val consentTrack = state.tracks.firstOrNull { it.id == aiConsentTrackId }
+        if (consentTrack != null) {
+            AlertDialog(
+                onDismissRequest = { aiConsentTrackId = null },
+                title = { Text("Auto-sync con Gemini") },
+                text = { Text("Se enviará el audio local completo de «${consentTrack.title}» (máx. 12 MiB) y, si existe, su letra a Firebase AI/Gemini. Se intentará alinear la letra o transcribir solo lo audible. Usa archivos que tengas autorización para procesar. Los tiempos son estimados; una respuesta inválida no reemplazará tu letra. Puede consumir datos o cuota.") },
+                confirmButton = {
+                    TextButton(
+                        enabled = state.activeTrackId == consentTrack.id && !state.lyricsAiBanner.isGenerating,
+                        onClick = {
+                            aiConsentTrackId = null
+                            viewModel.requestAiLyricsForActiveTrack(consentTrack.id)
+                        },
+                    ) { Text("Autorizar y sincronizar") }
+                },
+                dismissButton = { TextButton(onClick = { aiConsentTrackId = null }) { Text("Cancelar") } },
+            )
+        }
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val useRail = maxWidth >= 600.dp
 
@@ -268,7 +289,7 @@ fun OndaPrismaApp(
                                 palette = palette,
                                 onTogglePlayPause = viewModel::togglePlayPause,
                                 onOpenAudioPicker = {
-                                    audioPickerLauncher.launch(arrayOf("audio/mpeg", "audio/wav", "audio/x-wav", "audio/wave", "audio/*"))
+                                    audioPickerLauncher.launch(arrayOf("audio/*", "text/*", "application/octet-stream"))
                                 },
                                 onSelectSource = viewModel::setAudioSource,
                                 onSelectShape = viewModel::setWaveShape,
@@ -285,7 +306,7 @@ fun OndaPrismaApp(
                                 state = state,
                                 palette = palette,
                                 onImportAudio = {
-                                    audioPickerLauncher.launch(arrayOf("audio/mpeg", "audio/wav", "audio/x-wav", "audio/wave", "audio/*"))
+                                    audioPickerLauncher.launch(arrayOf("audio/*", "text/*", "application/octet-stream"))
                                 },
                                 onPlayTrack = viewModel::playTrack,
                                 onRemoveTrack = viewModel::removeTrack,
@@ -300,7 +321,7 @@ fun OndaPrismaApp(
                                 onVolumeChange = viewModel::setVolume,
                                 onSpeedChange = viewModel::setPlaybackSpeed,
                                 onOpenKaraoke = { viewModel.selectTab(AppTab.KARAOKE) },
-                                onRetryAiLyrics = { viewModel.requestAiLyricsForActiveTrack(isAuto = false) },
+                                onRetryAiLyrics = { aiConsentTrackId = state.activeTrack.id },
                                 onDismissAiBanner = viewModel::dismissLyricsAiNotice,
                             )
 
@@ -308,12 +329,12 @@ fun OndaPrismaApp(
                                 state = state,
                                 palette = palette,
                                 onTogglePlayPause = viewModel::togglePlayPause,
-                                onSeekToMs = viewModel::seekTo,
+                                onSeekToMs = viewModel::seekToLyric,
                                 onImportLyrics = {
                                     lyricsPickerLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
                                 },
                                 onOpenEditor = { viewModel.setLyricsEditorVisible(true) },
-                                onRequestAiLyrics = { viewModel.requestAiLyricsForActiveTrack(isAuto = false) },
+                                onRequestAiLyrics = { aiConsentTrackId = state.activeTrack.id },
                                 onDismissAiBanner = viewModel::dismissLyricsAiNotice,
                                 onToggleVocalMic = {
                                     if (state.karaokeVocalMonitor) {

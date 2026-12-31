@@ -48,32 +48,6 @@ enum class LoopMode(val label: String) {
     ONE("Repetir una"),
 }
 
-enum class TrackSourceType {
-    DEMO_SYNTH,
-    LOCAL_FILE,
-}
-
-@Immutable
-data class LyricLine(
-    val timeMs: Long,
-    val text: String,
-    val isTimestamped: Boolean = true,
-)
-
-@Immutable
-data class AudioTrackItem(
-    val id: String,
-    val title: String,
-    val artist: String,
-    val format: String,
-    val durationMs: Long,
-    val uriString: String? = null,
-    val sourceType: TrackSourceType = TrackSourceType.LOCAL_FILE,
-    val waveform: List<Float> = emptyList(),
-    val lyrics: List<LyricLine> = emptyList(),
-    val rawLrc: String = "",
-)
-
 @Immutable
 data class LyricsAiBannerState(
     val showNotice: Boolean = false,
@@ -344,6 +318,14 @@ data class SavedPreset(
     val config: VisualizerConfig,
 )
 
+enum class SignalOrigin(val label: String, val measured: Boolean = false) {
+    IDLE("Sin señal"),
+    PLAYER_MONO("PCM real • mono", true),
+    MIC_MONO("Micrófono • mono", true),
+    SYNTHETIC("Sintetizador"),
+    ESTIMATED("Animación estimada"),
+}
+
 class AudioFrame(
     val samples: FloatArray,
     val spectrum: FloatArray,
@@ -359,6 +341,7 @@ class AudioFrame(
     val stereoRight: Float,
     val isMicActive: Boolean,
     val timestampMs: Long,
+    val signalOrigin: SignalOrigin = SignalOrigin.IDLE,
 ) {
     companion object {
         const val SAMPLE_COUNT = 128

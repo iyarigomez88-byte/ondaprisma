@@ -17,3 +17,14 @@ local.properties
 .env
 debug.keystore
 .android-preview/
+
+# Never commit signing keys or local signing credentials
+*.jks
+*.keystore
+keystore.properties
+
+__pycache__/
+*.pyc
+
+/.debug-key.*/
+/app/build/

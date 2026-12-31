@@ -21,4 +21,13 @@ class MainActivity : ComponentActivity() {
             OndaPrismaApp(viewModel = viewModel)
         }
     }
+    override fun onStart() {
+        super.onStart()
+        viewModel.onForegroundChanged(true)
+    }
+
+    override fun onStop() {
+        viewModel.onForegroundChanged(false)
+        super.onStop()
+    }
 }

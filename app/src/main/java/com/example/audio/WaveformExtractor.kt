@@ -1,6 +1,7 @@
 package com.example.audio
 
 import android.content.Context
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -8,11 +9,11 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import java.io.InputStream
-import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.abs
 import kotlin.math.sqrt
 
 data class ExtractedAudioMetadata(
@@ -21,6 +22,7 @@ data class ExtractedAudioMetadata(
     val format: String,
     val durationMs: Long,
     val waveform: List<Float>,
+    val waveformEstimated: Boolean,
 )
 
 object WaveformExtractor {
@@ -72,18 +74,20 @@ object WaveformExtractor {
             }
         }
 
+        val coroutineContext = currentCoroutineContext()
         val waveform = when (formatLabel) {
-            "WAV" -> extractWavWaveform(context, uri, barCount)
-                ?: extractCompressedWaveform(context, uri, durationMs, barCount)
-            else -> extractCompressedWaveform(context, uri, durationMs, barCount)
-        } ?: buildFallbackEnvelope(barCount)
+            "WAV" -> extractWavWaveform(context, uri, barCount) { coroutineContext.ensureActive() }
+                ?: extractCompressedWaveform(context, uri, durationMs, barCount) { coroutineContext.ensureActive() }
+            else -> extractCompressedWaveform(context, uri, durationMs, barCount) { coroutineContext.ensureActive() }
+        }
 
         ExtractedAudioMetadata(
             title = title,
             artist = artist,
             format = formatLabel,
             durationMs = durationMs.coerceAtLeast(1_000L),
-            waveform = waveform,
+            waveform = waveform ?: emptyList(),
+            waveformEstimated = waveform == null,
         )
     }
 
@@ -107,213 +111,132 @@ object WaveformExtractor {
         context: Context,
         uri: Uri,
         barCount: Int,
-    ): List<Float>? {
-        var input: InputStream? = null
-        return try {
-            input = context.contentResolver.openInputStream(uri) ?: return null
-            val header = ByteArray(12)
-            if (input.read(header) < 12) return null
-            val riff = String(header, 0, 4)
-            val wave = String(header, 8, 4)
-            if (riff != "RIFF" || wave != "WAVE") return null
-
-            var audioFormat = 0
-            var channels = 1
-            var bitsPerSample = 16
-            var foundData = false
-            val chunkHeader = ByteArray(8)
-
-            // Walk RIFF subchunks so WAV files with LIST/JUNK/bext metadata decode cleanly
-            while (input.read(chunkHeader) == 8) {
-                val chunkId = String(chunkHeader, 0, 4)
-                val chunkSize = ByteBuffer.wrap(chunkHeader, 4, 4)
-                    .order(ByteOrder.LITTLE_ENDIAN).int.coerceAtLeast(0)
-                if (chunkId == "fmt ") {
-                    val fmtBytes = ByteArray(minOf(chunkSize, 40).coerceAtLeast(16))
-                    val fmtRead = input.read(fmtBytes)
-                    if (fmtRead < 16) return null
-                    val fmtBuf = ByteBuffer.wrap(fmtBytes, 0, fmtRead).order(ByteOrder.LITTLE_ENDIAN)
-                    audioFormat = fmtBuf.getShort(0).toInt() and 0xFFFF
-                    channels = fmtBuf.getShort(2).toInt().coerceAtLeast(1)
-                    bitsPerSample = fmtBuf.getShort(14).toInt().coerceAtLeast(8)
-                    val remaining = chunkSize - fmtRead
-                    if (remaining > 0) input.skip(remaining.toLong())
-                } else if (chunkId == "data") {
-                    foundData = true
-                    break
-                } else {
-                    if (chunkSize > 0) {
-                        val pad = if (chunkSize % 2 == 1) 1L else 0L
-                        input.skip(chunkSize.toLong() + pad)
-                    }
-                }
-            }
-
-            if (!foundData || (audioFormat != 1 && audioFormat != 3)) return null // PCM or IEEE float
-
-            val bytesPerSample = (bitsPerSample / 8).coerceAtLeast(1)
-            val maxBytesToRead = 4 * 1024 * 1024 // Cap at 4 MB sampling window for speed
-            val pcm = ByteArray(maxBytesToRead)
-            var totalRead = 0
-            while (totalRead < maxBytesToRead) {
-                val chunk = input.read(pcm, totalRead, maxBytesToRead - totalRead)
-                if (chunk <= 0) break
-                totalRead += chunk
-            }
-            if (totalRead < bytesPerSample * barCount) return null
-
-            val sampleCount = totalRead / (bytesPerSample * channels)
-            if (sampleCount <= 0) return null
-            val stride = (sampleCount / barCount).coerceAtLeast(1)
-            val peaks = FloatArray(barCount)
-
-            val pcmBuf = ByteBuffer.wrap(pcm, 0, totalRead).order(ByteOrder.LITTLE_ENDIAN)
-            for (bar in 0 until barCount) {
-                val startSample = bar * stride
-                val endSample = minOf(startSample + stride, sampleCount)
-                var sumSq = 0.0
-                var count = 0
-                val innerStep = ((endSample - startSample) / 64).coerceAtLeast(1)
-                var s = startSample
-                while (s < endSample) {
-                    val byteOffset = s * channels * bytesPerSample
-                    if (byteOffset + bytesPerSample <= totalRead) {
-                        val normalized = when (bitsPerSample) {
-                            8 -> ((pcm[byteOffset].toInt() and 0xFF) - 128) / 128.0
-                            16 -> pcmBuf.getShort(byteOffset).toDouble() / 32768.0
-                            else -> 0.0
-                        }
-                        sumSq += normalized * normalized
-                        count++
-                    }
-                    s += innerStep
-                }
-                peaks[bar] = if (count > 0) sqrt(sumSq / count).toFloat() else 0f
-            }
-            normalizePeaks(peaks)
-        } catch (_: Exception) {
-            null
-        } finally {
-            try {
-                input?.close()
-            } catch (_: Exception) {
-            }
+        checkCancellation: () -> Unit,
+    ): List<Float>? = try {
+        context.contentResolver.openInputStream(uri)?.buffered()?.use {
+            WavEnvelope.extract(it, barCount, checkCancellation)
         }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
     }
 
+    /** Decode the whole compressed track on Dispatchers.IO with a bounded PCM buffer. */
     private fun extractCompressedWaveform(
         context: Context,
         uri: Uri,
         durationMs: Long,
         barCount: Int,
+        checkCancellation: () -> Unit,
     ): List<Float>? {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         return try {
             extractor.setDataSource(context, uri, null)
-            var audioTrackIndex = -1
-            var format: MediaFormat? = null
-            for (i in 0 until extractor.trackCount) {
-                val trackFormat = extractor.getTrackFormat(i)
-                val trackMime = trackFormat.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (trackMime.startsWith("audio/")) {
-                    audioTrackIndex = i
-                    format = trackFormat
-                    break
-                }
-            }
-            if (audioTrackIndex < 0 || format == null) return null
-
-            val totalUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
-                format.getLong(MediaFormat.KEY_DURATION)
-            } else {
-                durationMs * 1_000L
-            }.coerceAtLeast(1_000_000L)
-
-            val trackMime = format.getString(MediaFormat.KEY_MIME) ?: return null
-            extractor.selectTrack(audioTrackIndex)
-            codec = MediaCodec.createDecoderByType(trackMime)
-            codec.configure(format, null, null, 0)
-            codec.start()
+            val index = (0 until extractor.trackCount).firstOrNull {
+                extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME).orEmpty().startsWith("audio/")
+            } ?: return null
+            val format = extractor.getTrackFormat(index)
+            val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION))
+                format.getLong(MediaFormat.KEY_DURATION) else durationMs * 1_000L
+            if (durationUs <= 0) return null
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
+            extractor.selectTrack(index)
+            val decoder = MediaCodec.createDecoderByType(mime)
+            codec = decoder
+            decoder.configure(format, null, null, 0)
+            decoder.start()
 
             val info = MediaCodec.BufferInfo()
-            val peaks = FloatArray(barCount)
-            val counts = IntArray(barCount)
-
-            // Sample evenly distributed windows across the song for fast decoding
-            val stepUs = (totalUs / barCount).coerceAtLeast(50_000L)
-            for (bar in 0 until barCount) {
-                val targetUs = bar * stepUs
-                extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                codec.flush()
-
-                val inputIndex = codec.dequeueInputBuffer(8_000L)
-                if (inputIndex >= 0) {
-                    val inputBuf = codec.getInputBuffer(inputIndex)
-                    if (inputBuf != null) {
-                        val size = extractor.readSampleData(inputBuf, 0)
-                        if (size >= 0) {
-                            codec.queueInputBuffer(inputIndex, 0, size, extractor.sampleTime, 0)
+            val sums = DoubleArray(barCount)
+            val counts = LongArray(barCount)
+            var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            var rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            var encoding = AudioFormat.ENCODING_PCM_16BIT
+            var inputEnded = false
+            var outputEnded = false
+            var stalls = 0
+            var firstPtsUs: Long? = null
+            while (!outputEnded && stalls < 500) {
+                checkCancellation()
+                var progressed = false
+                if (!inputEnded) {
+                    val inputIndex = decoder.dequeueInputBuffer(5_000L)
+                    if (inputIndex >= 0) {
+                        val buffer = decoder.getInputBuffer(inputIndex) ?: return null
+                        buffer.clear()
+                        val bytes = extractor.readSampleData(buffer, 0)
+                        if (bytes < 0) {
+                            decoder.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputEnded = true
                         } else {
-                            codec.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            decoder.queueInputBuffer(inputIndex, 0, bytes, extractor.sampleTime.coerceAtLeast(0L), 0)
+                            extractor.advance()
                         }
+                        progressed = true
                     }
                 }
-
-                val outIndex = codec.dequeueOutputBuffer(info, 12_000L)
-                if (outIndex >= 0) {
-                    val outBuf = codec.getOutputBuffer(outIndex)
-                    if (outBuf != null && info.size >= 2) {
-                        outBuf.position(info.offset)
-                        outBuf.limit(info.offset + info.size)
-                        val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                        var sumSq = 0.0
-                        val n = minOf(shortBuf.remaining(), 512)
-                        for (j in 0 until n) {
-                            val v = shortBuf.get(j).toDouble() / 32768.0
-                            sumSq += v * v
-                        }
-                        if (n > 0) {
-                            peaks[bar] += sqrt(sumSq / n).toFloat()
-                            counts[bar]++
-                        }
+                when (val outputIndex = decoder.dequeueOutputBuffer(info, 10_000L)) {
+                    MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val output = decoder.outputFormat
+                        channels = output.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        rate = output.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        encoding = if (output.containsKey(MediaFormat.KEY_PCM_ENCODING))
+                            output.getInteger(MediaFormat.KEY_PCM_ENCODING) else AudioFormat.ENCODING_PCM_16BIT
+                        progressed = true
                     }
-                    codec.releaseOutputBuffer(outIndex, false)
+                    else -> if (outputIndex >= 0) {
+                        try {
+                            val bytesPerSample = when (encoding) {
+                                AudioFormat.ENCODING_PCM_16BIT -> 2
+                                AudioFormat.ENCODING_PCM_FLOAT -> 4
+                                else -> return null
+                            }
+                            if (channels <= 0 || rate <= 0) return null
+                            val buffer = decoder.getOutputBuffer(outputIndex)
+                            if (info.size > 0 && buffer != null &&
+                                (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                buffer.position(info.offset)
+                                buffer.limit(info.offset + info.size)
+                                buffer.order(ByteOrder.LITTLE_ENDIAN)
+                                val frames = info.size / (bytesPerSample * channels)
+                                val startUs = firstPtsUs ?: info.presentationTimeUs.also { firstPtsUs = it }
+                                val elapsedUs = (info.presentationTimeUs - startUs).coerceAtLeast(0L)
+                                for (frame in 0 until frames) {
+                                    val ptsUs = elapsedUs + frame * 1_000_000L / rate
+                                    val bar = ((ptsUs.toDouble() / durationUs) * barCount).toInt().coerceIn(0, barCount - 1)
+                                    repeat(channels) {
+                                        val raw = if (bytesPerSample == 2) buffer.short / 32768.0 else buffer.float.toDouble()
+                                        val value = if (raw.isFinite()) raw.coerceIn(-1.0, 1.0) else 0.0
+                                        sums[bar] += value * value
+                                    }
+                                    counts[bar] += channels.toLong()
+                                }
+                            }
+                            outputEnded = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        } finally {
+                            decoder.releaseOutputBuffer(outputIndex, false)
+                        }
+                        progressed = true
+                    }
                 }
+                stalls = if (progressed) 0 else stalls + 1
             }
-
-            for (bar in 0 until barCount) {
-                if (counts[bar] > 0) peaks[bar] /= counts[bar]
+            if (!outputEnded || counts.all { it == 0L }) return null
+            val rms = FloatArray(barCount) {
+                if (counts[it] == 0L) 0f else sqrt(sums[it] / counts[it]).toFloat()
             }
-            val maxPeak = peaks.maxOrNull() ?: 0f
-            if (maxPeak < 0.01f) null else normalizePeaks(peaks)
+            val max = rms.maxOrNull() ?: 0f
+            rms.map { if (max > 0f) it / max else 0f }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         } finally {
-            try {
-                codec?.stop()
-                codec?.release()
-            } catch (_: Exception) {
-            }
-            try {
-                extractor.release()
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    private fun normalizePeaks(raw: FloatArray): List<Float> {
-        val maxVal = raw.maxOrNull()?.coerceAtLeast(0.01f) ?: 1f
-        return raw.map { v ->
-            (abs(v) / maxVal).coerceIn(0.08f, 1f)
-        }
-    }
-
-    private fun buildFallbackEnvelope(barCount: Int): List<Float> {
-        return List(barCount) { i ->
-            val t = i.toFloat() / (barCount - 1).coerceAtLeast(1)
-            val base = 0.25f + 0.55f * kotlin.math.sin(t * kotlin.math.PI).toFloat()
-            (base * (0.75f + 0.25f * abs(kotlin.math.sin(t * 19f)))).coerceIn(0.14f, 0.94f)
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
         }
     }
 }
